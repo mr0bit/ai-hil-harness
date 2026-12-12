@@ -1,0 +1,16 @@
+[package]
+name = "hil-plugins"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+hil-core = { path = "../hil-core" }
+hil-proto = { path = "../hil-proto" }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serialport = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,13 @@
+[package]
+name = "hil-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+hil-core = { path = "../hil-core" }
+hil-proto = { path = "../hil-proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serialport = { workspace = true }
+tokio = { workspace = true }

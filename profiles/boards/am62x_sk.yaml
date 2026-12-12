@@ -1,0 +1,45 @@
+id: "am62x_sk"
+display_name: "TI AM62x-SK EVM (Firmata Reset, External UART)"
+soc: "AM62X"
+
+observers:
+  - plugin: "delay"
+    enabled: true
+    primary: true
+    config:
+      settle_ms: 100
+
+  - plugin: "uart_banner"
+    enabled: false
+    primary: false
+    config:
+      port: "COM9"
+      baud_rate: 115200
+      boot_banner_regex: "(C|SBL|SYSFW|U-Boot|Booting)"
+
+reset_chain:
+  - plugin: "firmata"
+    kind: "warm"
+    enabled: true
+    boot_timeout_ms: 4000
+    config:
+      port: "COM6"
+      baud_rate: 57600
+      pin: 2                      # D2 -> J9 Pin 25 (CONN_MCU_RESETz)
+      active_low: true
+      open_drain: true
+      keep_open: true
+      pulse_ms: 100
+
+  - plugin: "firmata"
+    kind: "cold"
+    enabled: true
+    boot_timeout_ms: 4000
+    config:
+      port: "COM6"
+      baud_rate: 57600
+      pin: 3                      # D3 -> J9 Pin 28 (CONN_MCU_PORz)
+      active_low: true
+      open_drain: true
+      keep_open: true
+      pulse_ms: 150

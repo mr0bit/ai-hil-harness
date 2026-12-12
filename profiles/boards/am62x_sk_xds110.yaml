@@ -1,0 +1,22 @@
+id: "am62x_sk_xds110"
+display_name: "TI AM62x-SK EVM (XDS110 + FT4232H UART)"
+soc: "AM62X"
+
+observers:
+  - plugin: "uart_banner"
+    enabled: true
+    primary: true
+    config:
+      port: "COM9"
+      baud_rate: 115200
+      boot_banner_regex: "(C|SBL|SYSFW|U-Boot|Booting)"
+
+reset_chain:
+  - plugin: "xds110_reset"
+    kind: "warm"
+    enabled: true
+    boot_timeout_ms: 4000
+    config:
+      action: "toggle"
+      delay_ms: 100
+      serial: "S62A0198"
