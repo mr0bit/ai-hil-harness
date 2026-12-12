@@ -1,4 +1,6 @@
+use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use hil_core::{PluginRegistry, ResetOrchestrator};
@@ -129,6 +131,33 @@ async fn handle_request(
                             "delay_ms": { "type": "integer", "default": 100 }
                         }
                     }
+                },
+                {
+                    "name": "read_uart",
+                    "description": "Temporarily open a COM/UART port for duration_ms, capture output, and close it immediately (never holds a lock).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "port": { "type": "string", "description": "Serial port name (defaults to profile uart_banner port or COM9)" },
+                            "baud_rate": { "type": "integer", "default": 115200 },
+                            "duration_ms": { "type": "integer", "default": 1500 }
+                        }
+                    }
+                },
+                {
+                    "name": "write_uart",
+                    "description": "Temporarily open a COM/UART port, write data, optionally capture response for read_ms, and close it immediately.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "port": { "type": "string", "description": "Serial port name (defaults to profile uart_banner port or COM9)" },
+                            "baud_rate": { "type": "integer", "default": 115200 },
+                            "data": { "type": "string", "description": "UTF-8 string to write to the UART port" },
+                            "append_newline": { "type": "boolean", "default": true },
+                            "read_ms": { "type": "integer", "default": 500 }
+                        },
+                        "required": ["data"]
+                    }
                 }
             ]
         })),
@@ -222,10 +251,93 @@ async fn call_tool(
             }
             format!("xds110reset -a {} -d {} succeeded", action, delay_ms)
         }
+        "read_uart" => {
+            let port_name = resolve_uart_port(args, profile);
+            let baud = args.get("baud_rate").and_then(Value::as_u64).unwrap_or(115200) as u32;
+            let duration_ms = args.get("duration_ms").and_then(Value::as_u64).unwrap_or(1500);
+            let captured = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let mut port = serialport::new(&port_name, baud)
+                    .timeout(Duration::from_millis(100))
+                    .open()?;
+                let _ = port.write_data_terminal_ready(true);
+                let _ = port.write_request_to_send(true);
+                let mut out = Vec::new();
+                let mut buf = [0u8; 256];
+                let deadline = Instant::now() + Duration::from_millis(duration_ms);
+                while Instant::now() < deadline {
+                    match port.read(&mut buf) {
+                        Ok(0) => {}
+                        Ok(n) => out.extend_from_slice(&buf[..n]),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(out)
+            })
+            .await??;
+            serde_json::to_string_pretty(&json!({
+                "bytes": captured.len(),
+                "text": String::from_utf8_lossy(&captured),
+            }))?
+        }
+        "write_uart" => {
+            let port_name = resolve_uart_port(args, profile);
+            let baud = args.get("baud_rate").and_then(Value::as_u64).unwrap_or(115200) as u32;
+            let data = args
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("Missing 'data' argument"))?
+                .to_string();
+            let append_nl = args.get("append_newline").and_then(Value::as_bool).unwrap_or(true);
+            let read_ms = args.get("read_ms").and_then(Value::as_u64).unwrap_or(500);
+            let captured = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let mut port = serialport::new(&port_name, baud)
+                    .timeout(Duration::from_millis(100))
+                    .open()?;
+                let _ = port.write_data_terminal_ready(true);
+                let _ = port.write_request_to_send(true);
+                port.write_all(data.as_bytes())?;
+                if append_nl {
+                    port.write_all(b"\r\n")?;
+                }
+                port.flush()?;
+                let mut out = Vec::new();
+                let mut buf = [0u8; 256];
+                let deadline = Instant::now() + Duration::from_millis(read_ms);
+                while Instant::now() < deadline {
+                    match port.read(&mut buf) {
+                        Ok(0) => {}
+                        Ok(n) => out.extend_from_slice(&buf[..n]),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(out)
+            })
+            .await??;
+            serde_json::to_string_pretty(&json!({
+                "written": true,
+                "response_bytes": captured.len(),
+                "response_text": String::from_utf8_lossy(&captured),
+            }))?
+        }
         other => return Err(anyhow::anyhow!("Unknown tool: {}", other)),
     };
 
     Ok(json!({
         "content": [{ "type": "text", "text": text }]
     }))
+}
+
+fn resolve_uart_port(args: &Value, profile: &BoardProfile) -> String {
+    if let Some(p) = args.get("port").and_then(Value::as_str) {
+        return p.to_string();
+    }
+    profile
+        .observers
+        .iter()
+        .find(|o| o.plugin == "uart_banner")
+        .and_then(|o| o.config.get("port").and_then(Value::as_str))
+        .unwrap_or("COM9")
+        .to_string()
 }
