@@ -1,5 +1,9 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use hil_core::{PluginRegistry, ResetOrchestrator};
@@ -10,10 +14,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
+const MAX_PANE_LINES: usize = 400;
+
+struct AttachedUart {
+    running: Arc<AtomicBool>,
+    lines: Arc<StdMutex<VecDeque<String>>>,
+}
+
 struct AppState {
     mcp: Arc<McpServer>,
     bind_addr: String,
     busy: Mutex<()>,
+    attached_uarts: StdMutex<HashMap<String, AttachedUart>>,
 }
 
 #[derive(Deserialize)]
@@ -21,6 +33,122 @@ struct GuiToolReq {
     tool: String,
     #[serde(default)]
     arguments: Value,
+}
+
+#[derive(Deserialize)]
+struct PortReq {
+    port: String,
+    #[serde(default = "default_baud")]
+    baud_rate: u32,
+}
+
+fn default_baud() -> u32 {
+    115_200
+}
+
+impl AppState {
+    fn attach_uart(&self, port_name: &str, baud: u32) -> Result<()> {
+        let mut map = self
+            .attached_uarts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("UART map poisoned"))?;
+        if let Some(existing) = map.get(port_name) {
+            if existing.running.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+
+        let lines = Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_PANE_LINES)));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let mut port = serialport::new(port_name, baud)
+            .timeout(Duration::from_millis(100))
+            .open()
+            .map_err(|e| anyhow::anyhow!("Failed to attach {}: {}", port_name, e))?;
+        let _ = port.write_data_terminal_ready(true);
+        let _ = port.write_request_to_send(true);
+
+        let lines_bg = lines.clone();
+        let running_bg = running.clone();
+        std::thread::spawn(move || {
+            let mut raw = [0u8; 256];
+            let mut pending = String::new();
+            while running_bg.load(Ordering::SeqCst) {
+                match port.read(&mut raw) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&raw[..n]);
+                        for ch in text.chars() {
+                            if ch == '\n' {
+                                let clean = pending.trim_end_matches('\r').to_string();
+                                pending.clear();
+                                push_pane_line(&lines_bg, clean);
+                            } else if ch != '\r' {
+                                pending.push(ch);
+                            }
+                        }
+                        if !pending.is_empty() {
+                            push_pane_line(&lines_bg, std::mem::take(&mut pending));
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        if !pending.is_empty() {
+                            push_pane_line(&lines_bg, std::mem::take(&mut pending));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            running_bg.store(false, Ordering::SeqCst);
+        });
+
+        map.insert(port_name.to_string(), AttachedUart { running, lines });
+        Ok(())
+    }
+
+    fn yield_uart(&self, port_name: &str) {
+        if let Ok(mut map) = self.attached_uarts.lock() {
+            if let Some(entry) = map.remove(port_name) {
+                entry.running.store(false, Ordering::SeqCst);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    fn yield_all(&self) {
+        if let Ok(mut map) = self.attached_uarts.lock() {
+            for (_, entry) in map.drain() {
+                entry.running.store(false, Ordering::SeqCst);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    fn attached_snapshot(&self) -> HashMap<String, Vec<String>> {
+        let mut out = HashMap::new();
+        if let Ok(map) = self.attached_uarts.lock() {
+            for (port, entry) in map.iter() {
+                if entry.running.load(Ordering::SeqCst) {
+                    let lines = entry
+                        .lines
+                        .lock()
+                        .map(|g| g.iter().cloned().collect())
+                        .unwrap_or_default();
+                    out.insert(port.clone(), lines);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn push_pane_line(lines: &Arc<StdMutex<VecDeque<String>>>, line: String) {
+    if let Ok(mut guard) = lines.lock() {
+        if guard.len() >= MAX_PANE_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
 }
 
 pub async fn run_server(
@@ -35,10 +163,11 @@ pub async fn run_server(
         mcp,
         bind_addr: bind_addr.clone(),
         busy: Mutex::new(()),
+        attached_uarts: StdMutex::new(HashMap::new()),
     });
 
     let listener = TcpListener::bind(&bind_addr).await?;
-    println!("ai-hil GUI + MCP server listening on http://{}", bind_addr);
+    println!("ai-hil Studio + MCP server listening on http://{}", bind_addr);
     println!("MCP HTTP endpoint: http://{}/mcp", bind_addr);
 
     loop {
@@ -125,8 +254,35 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 "tools": tools.get("tools").cloned().unwrap_or(Value::Array(vec![])),
                 "tool_logs": state.mcp.tool_logs(),
                 "uart_events": state.mcp.uart_events(),
+                "attached_uarts": state.attached_snapshot(),
             });
             ("200 OK", "application/json", json.to_string())
+        }
+        ("POST", "/api/uart/attach") => {
+            let req: PortReq = serde_json::from_str(&body).unwrap_or(PortReq {
+                port: "COM9".to_string(),
+                baud_rate: 115200,
+            });
+            match state.attach_uart(&req.port, req.baud_rate) {
+                Ok(()) => ("200 OK", "application/json", r#"{"ok":true}"#.to_string()),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/uart/yield") => {
+            let req: PortReq = serde_json::from_str(&body).unwrap_or(PortReq {
+                port: "COM9".to_string(),
+                baud_rate: 115200,
+            });
+            state.yield_uart(&req.port);
+            ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
+        }
+        ("POST", "/api/uart/yield-all") => {
+            state.yield_all();
+            ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
         }
         ("POST", "/api/tool") => {
             let _lock = state.busy.lock().await;
@@ -142,11 +298,33 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     .await;
                 }
             };
-            match state
+            // If GUI calls read_uart/write_uart on an attached port, temporarily yield it first.
+            let temp_port = if req.tool == "read_uart" || req.tool == "write_uart" {
+                req.arguments
+                    .get("port")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let was_attached = temp_port
+                .as_deref()
+                .map(|p| state.attached_snapshot().contains_key(p))
+                .unwrap_or(false);
+            if let (Some(p), true) = (temp_port.as_deref(), was_attached) {
+                state.yield_uart(p);
+            }
+
+            let t0 = Instant::now();
+            let res = state
                 .mcp
                 .invoke_tool_logged("gui", &req.tool, &req.arguments)
-                .await
-            {
+                .await;
+            if let (Some(p), true) = (temp_port.as_deref(), was_attached) {
+                let _ = state.attach_uart(p, 115200);
+            }
+            let _ = t0;
+            match res {
                 Ok(r) => (
                     "200 OK",
                     "application/json",
@@ -183,145 +361,851 @@ async fn write_http(
     Ok(())
 }
 
-const INDEX_HTML: &str = r#"<!doctype html>
+const INDEX_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>ai-hil-harness · MCP &amp; UART Console</title>
+<title>ai-hil-harness Studio</title>
 <style>
-  :root { color-scheme: dark; --bg: #0f172a; --card: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --ok: #10b981; --err: #ef4444; --tx: #38bdf8; --rx: #34d399; }
-  body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 1280px; margin: 0 auto; }
-  .card { background: var(--card); border-radius: 10px; padding: 16px; border: 1px solid #334155; }
-  .full { grid-column: 1 / -1; }
-  h1 { margin: 0 0 6px; font-size: 20px; }
-  h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
-  button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 7px 12px; cursor: pointer; font-weight: 600; margin: 3px 6px 3px 0; font-size: 12px; }
-  button.warn { background: #d97706; }
-  button.cold { background: #dc2626; }
-  button.sec { background: #475569; }
-  input, select { background: #020617; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 8px; font-size: 12px; }
-  pre { background: #020617; padding: 10px; border-radius: 6px; overflow: auto; max-height: 240px; font-size: 12px; line-height: 1.45; margin: 8px 0 0; }
-  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-  .ok { background: rgba(16,185,129,.2); color: var(--ok); }
-  .err { background: rgba(239,68,68,.2); color: var(--err); }
-  .src { background: rgba(56,189,248,.18); color: var(--tx); }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #334155; vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .tx { color: var(--tx); }
-  .rx { color: var(--rx); }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100dvh; overflow: hidden;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 12px; background: #0B0E14; color: #E2E8F0;
+  }
+  .mono { font-family: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .app { display: flex; flex-direction: column; height: 100dvh; }
+  .topbar {
+    height: 44px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; background: #111622; border-bottom: 1px solid rgba(255,255,255,0.07); gap: 8px;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; color: #F8FAFC; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .d-ok { background: #10B981; } .d-warn { background: #F59E0B; } .d-idle { background: #64748B; }
+  .top-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  button {
+    padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.1);
+    background: #182032; color: #E2E8F0; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { background: #232E47; }
+  button:focus-visible { outline: 2px solid #38BDF8; outline-offset: 1px; }
+  button.active { background: #0C4A6E; color: #7DD3FC; border-color: #0284C7; }
+  button.warm { border-color: #D97706; color: #FCD34D; }
+  button.cold { border-color: #DC2626; color: #FCA5A5; }
+  button.yield { border-color: #F59E0B; background: #451A03; color: #FCD34D; }
+  input {
+    background: #080A0F; color: #E2E8F0; border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 5px; padding: 4px 7px; font-size: 11px;
+  }
+
+  /* Dockable Desktop Grid */
+  .dock-grid {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: 240px 4px 1fr;
+    grid-template-rows: 1fr 4px 210px;
+    background: #0B0E14;
+  }
+  .dock-zone {
+    min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column;
+    background: #111622;
+  }
+  .zone-left { grid-column: 1; grid-row: 1 / 4; border-right: 1px solid rgba(255,255,255,0.07); }
+  .split-v { grid-column: 2; grid-row: 1 / 4; cursor: ew-resize; background: #0B0E14; }
+  .split-v:hover { background: #38BDF8; }
+  .zone-center { grid-column: 3; grid-row: 1; background: #0B0E14; }
+  .split-h { grid-column: 3; grid-row: 2; cursor: ns-resize; background: #0B0E14; }
+  .split-h:hover { background: #38BDF8; }
+  .zone-bottom { grid-column: 3; grid-row: 3; border-top: 1px solid rgba(255,255,255,0.07); }
+
+  /* Dockable Window Chrome */
+  .win {
+    display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0;
+    background: #111622; border: 1px solid rgba(255,255,255,0.07); border-radius: 6px; margin: 4px; overflow: hidden;
+  }
+  .win.dragging { opacity: 0.5; }
+  .dock-zone.drag-over { outline: 2px dashed #38BDF8; outline-offset: -3px; }
+  .win-bar {
+    height: 28px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 8px; background: #161D2D; border-bottom: 1px solid rgba(255,255,255,0.07);
+    cursor: grab; user-select: none; font-size: 11px; font-weight: 600; color: #CBD5E1;
+  }
+  .win-actions { display: flex; gap: 4px; align-items: center; }
+  .win-btn { padding: 1px 6px; font-size: 10px; border-radius: 4px; }
+  .win-btn.win-close-btn:hover { background: #7F1D1D; border-color: #EF4444; color: #FCA5A5; }
+  .win-btn.win-min-btn.active { background: #0C4A6E; color: #7DD3FC; border-color: #0284C7; }
+  .win-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
+  .win.minimized { flex: 0 0 auto; }
+  .win.minimized .win-bar { border-bottom: 0; }
+  .win.minimized .win-body { display: none !important; }
+  .win.closed { display: none !important; }
+  .win.floating {
+    position: fixed; z-index: 90; width: 520px; height: 340px;
+    box-shadow: 0 18px 48px rgba(0,0,0,0.65); border-color: #38BDF8;
+  }
+  .win.floating.minimized { height: auto; width: 280px; }
+
+  /* Restore Bar & Panes Menu */
+  .restore-bar {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 12px; background: #0E131D; border-bottom: 1px solid rgba(255,255,255,0.07);
+    font-size: 11px; flex-shrink: 0; flex-wrap: wrap;
+  }
+  .restore-bar.visible { display: flex; }
+  .restore-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .restore-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px; font-size: 10.5px;
+    background: #182032; border: 1px solid rgba(56,189,248,0.35); color: #CBD5E1;
+  }
+  .restore-chip:hover { background: #1E293B; border-color: #38BDF8; color: #F8FAFC; }
+  .restore-chip .chip-state { color: #7DD3FC; font-size: 9.5px; text-transform: uppercase; }
+
+  .panes-menu-wrap { position: relative; display: inline-block; }
+  .panes-menu {
+    position: absolute; right: 0; top: calc(100% + 4px); z-index: 120;
+    min-width: 300px; background: #161D2D; border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 8px; box-shadow: 0 12px 32px rgba(0,0,0,0.65); padding: 6px;
+  }
+  .panes-menu[hidden] { display: none; }
+  .panes-menu-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; border-radius: 5px; font-size: 11px; color: #E2E8F0;
+  }
+  .panes-menu-item:hover { background: #1E293B; }
+  .panes-menu-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .panes-menu-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .panes-menu-actions { display: flex; gap: 4px; flex-shrink: 0; }
+  .panes-menu-sep { height: 1px; background: rgba(255,255,255,0.08); margin: 5px 0; }
+
+  /* Left Rail */
+  .rail-row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 11px;
+  }
+  .rail-row:last-child { border-bottom: 0; }
+  .glow-amber { box-shadow: 0 0 10px #F59E0B; background: #F59E0B !important; }
+
+  /* Wokwi ESD Mat */
+  .esd-mat {
+    background-color: #131924;
+    background-image: radial-gradient(rgba(255,255,255,0.07) 1px, transparent 1px);
+    background-size: 16px 16px;
+    padding: 8px; border-bottom: 1px solid rgba(255,255,255,0.07);
+  }
+  .wire-glow { filter: drop-shadow(0 0 6px #F59E0B); stroke: #FCD34D !important; }
+
+  /* 2x2 UART Grid */
+  .uart-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; height: 100%; min-height: 0;
+  }
+  .uart-grid.focus-one { grid-template-columns: 1fr; }
+  .uart-pane {
+    min-width: 0; min-height: 110px; display: flex; flex-direction: column;
+    border-radius: 7px; background: #080A0F; overflow: hidden;
+  }
+  .pane-obs { border: 1px dashed rgba(255,255,255,0.16); }
+  .pane-att { border: 1px solid #10B981; }
+  .uart-head {
+    background: #111622; padding: 5px 8px; display: flex; justify-content: space-between; align-items: center;
+    border-bottom: 1px solid rgba(255,255,255,0.07); font-size: 11px; gap: 6px;
+  }
+  .pill { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+  .p-obs { background: #1E293B; color: #CBD5E1; border: 1px solid #475569; }
+  .p-att { background: #064E3B; color: #6EE7B7; border: 1px solid #10B981; }
+  .uart-log {
+    flex: 1; min-height: 0; overflow: auto; padding: 7px 8px;
+    font-size: 11.5px; line-height: 1.5; color: #CBD5E1; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .marker { color: #7DD3FC; font-size: 10px; user-select: none; margin: 2px 0; }
+  .uart-foot {
+    background: #111622; border-top: 1px solid rgba(255,255,255,0.07);
+    padding: 4px 8px; display: flex; gap: 6px; align-items: center;
+  }
+
+  /* Timeline Master-Detail */
+  .tl-split { display: grid; grid-template-columns: 1.4fr 1fr; gap: 8px; height: 100%; min-height: 0; }
+  .tl-list { overflow: auto; min-height: 0; }
+  .tl-row {
+    display: grid; grid-template-columns: 74px 80px 105px 1fr 54px; gap: 6px;
+    padding: 4px 6px; border-radius: 4px; cursor: pointer; align-items: center; font-size: 11px;
+  }
+  .tl-row:hover { background: #182032; }
+  .tl-row.sel { background: #1E293B; border: 1px solid rgba(255,255,255,0.12); }
+  .json-well {
+    background: #080A0F; border: 1px solid rgba(255,255,255,0.07); border-radius: 6px;
+    padding: 8px; overflow: auto; font-size: 11px; color: #7DD3FC; white-space: pre-wrap;
+  }
 </style>
 </head>
 <body>
-<div class="grid">
-  <div class="card full">
-    <h1>ai-hil-harness · MCP Server &amp; Hardware Monitor</h1>
-    <div id="boardMeta" style="color: var(--muted); font-size: 13px;">Loading...</div>
-  </div>
-
-  <div class="card">
-    <h2>MCP Controls &amp; Reset Sequences</h2>
-    <div>
-      <button onclick="callTool('reset_target', {mode:'warm'})">Warm Reset (D2)</button>
-      <button class="cold" onclick="callTool('reset_target', {mode:'cold'})">Cold Reset (D3)</button>
-      <button class="warn" onclick="callTool('reset_target', {mode:'auto'})">Auto Escalate</button>
-      <button class="sec" onclick="callTool('xds110_reset', {action:'toggle', delay_ms:100})">XDS110 nRESET</button>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <span class="dot d-ok"></span>
+      <span>ai-hil-harness Studio</span>
+      <span id="boardName" class="mono" style="color:#94A3B8;font-size:11px;">AM62x-SK</span>
+      <button id="copyMcpBtn" onclick="copyMcp()">127.0.0.1:7420/mcp · Copy JSON</button>
     </div>
-    <div style="margin-top:10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-      <input id="uartPort" value="COM9" style="width:70px;" title="COM port">
-      <input id="uartTx" placeholder="Send UART text..." style="flex:1; min-width:160px;">
-      <button class="sec" onclick="sendUart()">Write UART</button>
-      <button class="sec" onclick="readUart()">Read UART (1.5s)</button>
+    <div class="top-group">
+      <button class="warm" onclick="callTool('reset_target',{mode:'warm'})">Warm (D2) <span style="color:#94A3B8">Alt+W</span></button>
+      <button id="coldBtn" class="cold" onclick="confirmCold()">Cold (D3) <span style="color:#94A3B8">Alt+C</span></button>
+      <button onclick="callTool('xds110_reset',{action:'toggle',delay_ms:100})">XDS110</button>
+      <button id="yieldAllBtn" class="yield" onclick="yieldAll()" style="display:none;">Yield All (Alt+Y)</button>
+      <button id="modeSplit" class="active" onclick="setStageMode('split')">Split Bench</button>
+      <button id="modeUart" onclick="setStageMode('uart')">UART Focus</button>
+      <button id="modeTwin" onclick="setStageMode('twin')">Twin Full</button>
+      <div class="panes-menu-wrap">
+        <button type="button" id="panesMenuBtn" aria-haspopup="true" aria-expanded="false" aria-controls="panesMenu" onclick="togglePanesMenu(event)" title="Show, minimize, or close panes">Panes ▾</button>
+        <div id="panesMenu" class="panes-menu" role="menu" aria-label="Pane visibility" hidden></div>
+      </div>
+      <button type="button" onclick="resetDockLayout()" title="Restore all panes, sizes, and dock positions">Reset Layout</button>
     </div>
-    <h2 style="margin-top:14px;">Available MCP Tools</h2>
-    <div id="toolsList" style="font-size:12px; color:var(--muted);"></div>
   </div>
 
-  <div class="card">
-    <h2>Connected COM Ports (Non-Locking)</h2>
-    <pre id="portsOut">Scanning...</pre>
+  <div id="restoreBar" class="restore-bar" aria-label="Minimized and closed panes">
+    <div id="restoreChips" class="restore-chips"></div>
+    <button type="button" class="win-btn" onclick="restoreAllPanes()" title="Restore all minimized or closed panes">Restore All</button>
   </div>
 
-  <div class="card full">
-    <h2>UART Serial Monitor (AI &amp; GUI TX/RX)</h2>
-    <pre id="uartMonitor" class="mono">(no UART traffic yet)</pre>
+  <div id="dockGrid" class="dock-grid">
+    <div id="zone-left" class="dock-zone zone-left" data-zone="left"></div>
+    <div id="splitV" class="split-v"></div>
+    <div id="zone-center" class="dock-zone zone-center" data-zone="center"></div>
+    <div id="splitH" class="split-h"></div>
+    <div id="zone-bottom" class="dock-zone zone-bottom" data-zone="bottom"></div>
   </div>
+</div>
 
-  <div class="card full">
-    <h2>Session Tool Invocation Log</h2>
-    <div style="max-height: 320px; overflow: auto;">
-      <table>
-        <thead>
-          <tr><th>#</th><th>Time</th><th>Source</th><th>Tool</th><th>Params</th><th>Result</th><th>ms</th></tr>
-        </thead>
-        <tbody id="toolLogsBody"></tbody>
-      </table>
+<!-- Dockable Windows Pool -->
+<div id="win-rails" class="win" draggable="true" data-win="rails">
+  <div class="win-bar">
+    <span>Hardware Rails &amp; Ports</span>
+    <div class="win-actions" onmousedown="event.stopPropagation()">
+      <button type="button" class="win-btn" onclick="toggleFloat('win-rails')" title="Float or dock pane" aria-label="Float or dock Hardware Rails &amp; Ports">Float</button>
+      <button type="button" class="win-btn win-min-btn" data-min-btn="win-rails" onclick="toggleMinimize('win-rails')" title="Minimize pane" aria-label="Minimize Hardware Rails &amp; Ports" aria-pressed="false">─</button>
+      <button type="button" class="win-btn win-close-btn" onclick="closePane('win-rails')" title="Close pane" aria-label="Close Hardware Rails &amp; Ports">✕</button>
+    </div>
+  </div>
+  <div class="win-body">
+    <div class="rail-row"><span><span id="dotD2" class="dot d-ok"></span> D2 -> J9.25 (Warm)</span><span class="mono" style="color:#94A3B8">Hi-Z</span></div>
+    <div class="rail-row"><span><span id="dotD3" class="dot d-ok"></span> D3 -> J9.28 (Cold)</span><span class="mono" style="color:#94A3B8">Hi-Z</span></div>
+    <div class="rail-row"><span><span class="dot d-idle"></span> XDS110</span><span class="mono" style="color:#94A3B8">S62A0198</span></div>
+    <div class="rail-row"><span><span class="dot d-ok"></span> Firmata Pool</span><span class="mono" style="color:#94A3B8">COM6 · keep_open</span></div>
+    <div style="margin-top:10px;font-size:10px;color:#94A3B8;text-transform:uppercase;">Detected Host Ports</div>
+    <pre id="portsList" class="mono" style="font-size:10.5px;color:#CBD5E1;white-space:pre-wrap;margin:6px 0 0;">Scanning...</pre>
+  </div>
+</div>
+
+<div id="win-stage" class="win" draggable="true" data-win="stage">
+  <div class="win-bar">
+    <span>Wokwi 2D Bench Twin &amp; Multi-UART Stage</span>
+    <div class="win-actions" onmousedown="event.stopPropagation()">
+      <button type="button" class="win-btn" onclick="toggleFloat('win-stage')" title="Float or dock pane" aria-label="Float or dock Wokwi 2D Bench Twin &amp; Multi-UART Stage">Float</button>
+      <button type="button" class="win-btn win-min-btn" data-min-btn="win-stage" onclick="toggleMinimize('win-stage')" title="Minimize pane" aria-label="Minimize Wokwi 2D Bench Twin &amp; Multi-UART Stage" aria-pressed="false">─</button>
+      <button type="button" class="win-btn win-close-btn" onclick="closePane('win-stage')" title="Close pane" aria-label="Close Wokwi 2D Bench Twin &amp; Multi-UART Stage">✕</button>
+    </div>
+  </div>
+  <div class="win-body" style="padding:0;display:flex;flex-direction:column;">
+    <div id="twinSection" class="esd-mat">
+      <svg viewBox="0 0 920 230" xmlns="http://www.w3.org/2000/svg" style="max-height:200px;width:100%;">
+        <rect x="18" y="82" width="52" height="36" rx="4" fill="#1F2937" stroke="#4B5563" stroke-width="1.5"/>
+        <rect x="70" y="89" width="16" height="22" fill="#94A3B8"/>
+        <text x="23" y="104" fill="#E2E8F0" font-size="9" font-family="monospace">COM6</text>
+
+        <rect x="86" y="28" width="240" height="170" rx="10" fill="#007C8C" stroke="#22D3EE" stroke-width="1.5"/>
+        <text x="104" y="54" fill="#ECFEFF" font-size="13" font-weight="700">ARDUINO DUE</text>
+        <text x="104" y="70" fill="#CFFAFE" font-size="9.5" font-family="monospace">StandardFirmata v2.5 · 3.3V</text>
+        <rect x="155" y="88" width="64" height="64" rx="4" fill="#111827" stroke="#475569"/>
+        <text x="163" y="124" fill="#94A3B8" font-size="8.5" font-family="monospace">SAM3X8E</text>
+
+        <rect x="284" y="56" width="32" height="118" rx="4" fill="#0F172A" stroke="#334155"/>
+        <g style="cursor:pointer" onclick="callTool('reset_target',{mode:'warm'})">
+          <circle cx="300" cy="78" r="5" fill="#1E293B" stroke="#F59E0B" stroke-width="1.5"/>
+          <text x="256" y="81" fill="#FCD34D" font-size="9.5" font-family="monospace" font-weight="700">D2</text>
+        </g>
+        <g style="cursor:pointer" onclick="confirmCold()">
+          <circle cx="300" cy="112" r="5" fill="#1E293B" stroke="#EF4444" stroke-width="1.5"/>
+          <text x="256" y="115" fill="#FCA5A5" font-size="9.5" font-family="monospace" font-weight="700">D3</text>
+        </g>
+        <circle cx="300" cy="146" r="5" fill="#1E293B" stroke="#64748B" stroke-width="1.5"/>
+        <text x="250" y="149" fill="#CBD5E1" font-size="9.5" font-family="monospace" font-weight="700">GND</text>
+
+        <path id="wireD2" d="M 305 78 L 385 78 Q 395 78 395 88 L 395 92 Q 395 102 405 102 L 516 102" fill="none" stroke="#F59E0B" stroke-width="3.5" stroke-linecap="round"/>
+        <path id="wireD3" d="M 305 112 L 370 112 Q 380 112 380 122 L 380 126 Q 380 136 390 136 L 516 136" fill="none" stroke="#EF4444" stroke-width="3.5" stroke-linecap="round"/>
+        <path id="wireGnd" d="M 305 146 L 365 146 Q 375 146 375 156 L 375 160 Q 375 170 385 170 L 516 170" fill="none" stroke="#64748B" stroke-width="3.5" stroke-linecap="round"/>
+
+        <text x="398" y="72" fill="#FCD34D" font-size="9" font-family="monospace">CONN_MCU_RESETz (Warm)</text>
+        <text x="398" y="129" fill="#FCA5A5" font-size="9" font-family="monospace">CONN_MCU_PORz (Cold)</text>
+
+        <rect x="495" y="14" width="340" height="198" rx="10" fill="#0F5132" stroke="#34D399" stroke-width="1.5"/>
+        <text x="514" y="38" fill="#ECFDF5" font-size="13" font-weight="700">SK-AM62 (PROC114E3)</text>
+        <text x="514" y="54" fill="#A7F3D0" font-size="9.5" font-family="monospace">AM62x GP · Click D2/D3/XDS110 to act</text>
+
+        <rect x="510" y="82" width="54" height="106" rx="4" fill="#0F172A" stroke="#334155"/>
+        <text x="514" y="74" fill="#A7F3D0" font-size="9" font-family="monospace" font-weight="700">J9 MCU HDR</text>
+        <circle cx="522" cy="102" r="4.5" fill="#1E293B" stroke="#F59E0B" stroke-width="1.5"/><text x="532" y="105" fill="#FCD34D" font-size="8.5" font-family="monospace">P25</text>
+        <circle cx="522" cy="136" r="4.5" fill="#1E293B" stroke="#EF4444" stroke-width="1.5"/><text x="532" y="139" fill="#FCA5A5" font-size="8.5" font-family="monospace">P28</text>
+        <circle cx="522" cy="170" r="4.5" fill="#1E293B" stroke="#64748B" stroke-width="1.5"/><text x="532" y="173" fill="#CBD5E1" font-size="8.5" font-family="monospace">P27</text>
+
+        <rect x="615" y="78" width="96" height="96" rx="6" fill="#111827" stroke="#475569" stroke-width="1.5"/>
+        <text x="640" y="124" fill="#F8FAFC" font-size="11" font-family="monospace" font-weight="700">AM62x</text>
+        <text x="644" y="140" fill="#94A3B8" font-size="9" font-family="monospace">GP SoC</text>
+
+        <circle cx="745" cy="40" r="4" fill="#10B981"/><text x="754" y="43" fill="#ECFDF5" font-size="8.5" font-family="monospace">PWR</text>
+        <circle id="rstStatLed" cx="745" cy="58" r="4" fill="#10B981"/><text x="754" y="61" fill="#ECFDF5" font-size="8.5" font-family="monospace">RESETSTATz</text>
+
+        <g style="cursor:pointer" onclick="setStageMode('uart')">
+          <rect x="815" y="74" width="84" height="36" rx="4" fill="#1E293B" stroke="#38BDF8" stroke-width="1.2"/>
+          <text x="823" y="90" fill="#7DD3FC" font-size="8.5" font-family="monospace" font-weight="700">FT4232H</text>
+          <text x="823" y="103" fill="#CBD5E1" font-size="8" font-family="monospace">COM9..12</text>
+        </g>
+        <g style="cursor:pointer" onclick="callTool('xds110_reset',{action:'toggle',delay_ms:100})">
+          <rect x="815" y="134" width="84" height="36" rx="4" fill="#1E293B" stroke="#64748B" stroke-width="1.2"/>
+          <text x="823" y="150" fill="#E2E8F0" font-size="8.5" font-family="monospace" font-weight="700">XDS110</text>
+          <text x="823" y="163" fill="#94A3B8" font-size="8" font-family="monospace">S62A0198</text>
+        </g>
+      </svg>
+    </div>
+
+    <div id="uartSection" style="flex:1;min-height:0;padding:8px;overflow:auto;">
+      <div id="uartGrid" class="uart-grid"></div>
     </div>
   </div>
 </div>
+
+<div id="win-timeline" class="win" draggable="true" data-win="timeline">
+  <div class="win-bar">
+    <span>Session MCP Tool Timeline</span>
+    <div class="win-actions" onmousedown="event.stopPropagation()">
+      <button type="button" class="win-btn active" onclick="setFilter('all', this)">All</button>
+      <button type="button" class="win-btn" onclick="setFilter('mcp-http', this)">AI</button>
+      <button type="button" class="win-btn" onclick="setFilter('gui', this)">GUI</button>
+      <button type="button" class="win-btn" onclick="toggleFloat('win-timeline')" title="Float or dock pane" aria-label="Float or dock Session MCP Tool Timeline">Float</button>
+      <button type="button" class="win-btn win-min-btn" data-min-btn="win-timeline" onclick="toggleMinimize('win-timeline')" title="Minimize pane" aria-label="Minimize Session MCP Tool Timeline" aria-pressed="false">─</button>
+      <button type="button" class="win-btn win-close-btn" onclick="closePane('win-timeline')" title="Close pane" aria-label="Close Session MCP Tool Timeline">✕</button>
+    </div>
+  </div>
+  <div class="win-body">
+    <div class="tl-split">
+      <div id="tlList" class="tl-list"></div>
+      <pre id="tlInspector" class="json-well mono">Select a tool call to inspect Params &amp; Result JSON.</pre>
+    </div>
+  </div>
+</div>
+
 <script>
-function fmtTime(ms) {
-  return new Date(ms).toLocaleTimeString();
-}
-function esc(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
-async function refresh() {
-  const r = await fetch('/api/status');
-  const d = await r.json();
-  document.getElementById('boardMeta').innerHTML =
-    `${esc(d.board.display_name)} (<code>${esc(d.board.id)}</code>) · SoC: ${esc(d.board.soc)} · MCP HTTP: <code>${esc(d.mcp_endpoint)}</code>`;
-  document.getElementById('portsOut').textContent = d.ports.length ? d.ports.join('\n') : 'No COM ports detected';
-  document.getElementById('toolsList').innerHTML = (d.tools || []).map(t =>
-    `<div style="margin-bottom:4px;"><code>${esc(t.name)}</code> — ${esc(t.description)}</div>`
-  ).join('');
+const UARTS = [
+  { port: 'COM9', label: 'Main UART0 (RBL/SBL)' },
+  { port: 'COM10', label: 'WKUP UART0' },
+  { port: 'COM11', label: 'MCU UART0' },
+  { port: 'COM12', label: 'M4F / Main1' }
+];
+let focusedPort = null;
+let tlFilter = 'all';
+let selectedLogId = null;
+let coldArmed = false;
+let lastStatus = null;
 
-  const uartEl = document.getElementById('uartMonitor');
-  if (!d.uart_events.length) {
-    uartEl.textContent = '(no UART TX/RX recorded yet — ports stay unlocked until read_uart/write_uart is called)';
-  } else {
-    uartEl.innerHTML = d.uart_events.map(ev => {
-      const cls = ev.direction === 'TX' ? 'tx' : 'rx';
-      const arrow = ev.direction === 'TX' ? '>>' : '<<';
-      return `<div class="${cls}">[${fmtTime(ev.timestamp_ms)}] ${esc(ev.port)} ${arrow} (${ev.bytes}B) ${esc(ev.text)}</div>`;
-    }).join('');
-    uartEl.scrollTop = uartEl.scrollHeight;
+const PANE_META = [
+  { id: 'win-rails', title: 'Hardware Rails & Ports' },
+  { id: 'win-stage', title: 'Wokwi 2D Bench Twin & Multi-UART Stage' },
+  { id: 'win-timeline', title: 'Session MCP Tool Timeline' }
+];
+const DEFAULT_DOCK = { 'win-rails': 'left', 'win-stage': 'center', 'win-timeline': 'bottom' };
+const DEFAULT_LEFT_WIDTH = 240;
+const DEFAULT_BOTTOM_HEIGHT = 210;
+const VALID_ZONES = ['left', 'center', 'bottom'];
+
+let dockState = {
+  zones: { ...DEFAULT_DOCK },
+  minimized: {},
+  closed: {},
+  leftWidth: DEFAULT_LEFT_WIDTH,
+  bottomHeight: DEFAULT_BOTTOM_HEIGHT
+};
+
+function clampNum(v, min, max, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+function readDockState() {
+  const base = {
+    zones: { ...DEFAULT_DOCK },
+    minimized: {},
+    closed: {},
+    leftWidth: DEFAULT_LEFT_WIDTH,
+    bottomHeight: DEFAULT_BOTTOM_HEIGHT
+  };
+  try {
+    const raw = JSON.parse(localStorage.getItem('hil_dock_v1') || 'null');
+    if (!raw || typeof raw !== 'object') return base;
+    if (raw.zones && typeof raw.zones === 'object') {
+      for (const p of PANE_META) {
+        if (VALID_ZONES.includes(raw.zones[p.id])) base.zones[p.id] = raw.zones[p.id];
+        if (raw.minimized && raw.minimized[p.id]) base.minimized[p.id] = true;
+        if (raw.closed && raw.closed[p.id]) {
+          base.closed[p.id] = true;
+          delete base.minimized[p.id];
+        }
+      }
+      base.leftWidth = clampNum(raw.leftWidth, 160, 420, DEFAULT_LEFT_WIDTH);
+      base.bottomHeight = clampNum(raw.bottomHeight, 120, 420, DEFAULT_BOTTOM_HEIGHT);
+      return base;
+    }
+    // Migrate legacy flat { winId: zone } format cleanly
+    for (const p of PANE_META) {
+      if (VALID_ZONES.includes(raw[p.id])) base.zones[p.id] = raw[p.id];
+    }
+    return base;
+  } catch (_) {
+    return base;
   }
-
-  const tbody = document.getElementById('toolLogsBody');
-  const logs = [...(d.tool_logs || [])].reverse();
-  tbody.innerHTML = logs.map(l => `
-    <tr>
-      <td>${l.id}</td>
-      <td>${fmtTime(l.timestamp_ms)}</td>
-      <td><span class="pill src">${esc(l.source)}</span></td>
-      <td class="mono">${esc(l.tool)}</td>
-      <td class="mono">${esc(JSON.stringify(l.params))}</td>
-      <td class="mono"><span class="pill ${l.ok ? 'ok' : 'err'}">${l.ok ? 'OK' : 'ERR'}</span> ${esc(JSON.stringify(l.result))}</td>
-      <td>${l.duration_ms}</td>
-    </tr>
-  `).join('');
 }
+
+function saveDockState() {
+  localStorage.setItem('hil_dock_v1', JSON.stringify(dockState));
+}
+
+function applyPaneStates() {
+  for (const p of PANE_META) {
+    const w = document.getElementById(p.id);
+    if (!w) continue;
+    const isClosed = !!dockState.closed[p.id];
+    const isMin = !isClosed && !!dockState.minimized[p.id];
+    w.classList.toggle('closed', isClosed);
+    w.classList.toggle('minimized', isMin);
+    const minBtn = w.querySelector(`[data-min-btn="${p.id}"]`);
+    if (minBtn) {
+      minBtn.textContent = isMin ? '▢' : '─';
+      minBtn.title = isMin ? 'Restore pane' : 'Minimize pane';
+      minBtn.setAttribute('aria-label', (isMin ? 'Restore ' : 'Minimize ') + p.title);
+      minBtn.setAttribute('aria-pressed', isMin ? 'true' : 'false');
+      minBtn.classList.toggle('active', isMin);
+    }
+  }
+}
+
+function updateDockGrid() {
+  const zLeft = document.getElementById('zone-left');
+  const zCenter = document.getElementById('zone-center');
+  const zBottom = document.getElementById('zone-bottom');
+  const sV = document.getElementById('splitV');
+  const sH = document.getElementById('splitH');
+  const visibleIn = z => Array.from(z.querySelectorAll(':scope > .win:not(.closed):not(.floating)'));
+  const leftPanes = visibleIn(zLeft);
+  const centerPanes = visibleIn(zCenter);
+  const bottomPanes = visibleIn(zBottom);
+  const hasLeft = leftPanes.length > 0;
+  const hasCenter = centerPanes.length > 0;
+  const hasBottom = bottomPanes.length > 0;
+
+  zLeft.style.display = hasLeft ? 'flex' : 'none';
+  sV.style.display = (hasLeft && (hasCenter || hasBottom)) ? 'block' : 'none';
+  zCenter.style.display = hasCenter ? 'flex' : 'none';
+  zBottom.style.display = hasBottom ? 'flex' : 'none';
+  sH.style.display = (hasCenter && hasBottom) ? 'block' : 'none';
+
+  const leftMin = hasLeft && leftPanes.every(w => w.classList.contains('minimized'));
+  const centerMin = hasCenter && centerPanes.every(w => w.classList.contains('minimized'));
+  const bottomMin = hasBottom && bottomPanes.every(w => w.classList.contains('minimized'));
+
+  grid.style.gridTemplateColumns = !hasLeft
+    ? '0px 0px 1fr'
+    : (leftMin ? 'auto 4px 1fr' : `${dockState.leftWidth}px 4px 1fr`);
+
+  if (!hasCenter && !hasBottom) {
+    grid.style.gridTemplateRows = '1fr 0px 0px';
+  } else if (hasCenter && !hasBottom) {
+    grid.style.gridTemplateRows = '1fr 0px 0px';
+  } else if (!hasCenter && hasBottom) {
+    grid.style.gridTemplateRows = '0px 0px 1fr';
+  } else if (bottomMin && !centerMin) {
+    grid.style.gridTemplateRows = '1fr 4px auto';
+  } else if (centerMin && !bottomMin) {
+    grid.style.gridTemplateRows = 'auto 4px 1fr';
+  } else if (centerMin && bottomMin) {
+    grid.style.gridTemplateRows = 'auto 4px auto';
+  } else {
+    grid.style.gridTemplateRows = `1fr 4px ${dockState.bottomHeight}px`;
+  }
+}
+
+function renderPaneControls() {
+  const bar = document.getElementById('restoreBar');
+  const chips = document.getElementById('restoreChips');
+  const menuBtn = document.getElementById('panesMenuBtn');
+  const menu = document.getElementById('panesMenu');
+
+  const inactive = PANE_META.filter(p => dockState.closed[p.id] || dockState.minimized[p.id]);
+  bar.classList.toggle('visible', inactive.length > 0);
+  chips.innerHTML = inactive.map(p => {
+    const state = dockState.closed[p.id] ? 'Closed' : 'Minimized';
+    return `<button type="button" class="restore-chip" onclick="restorePane('${p.id}')" title="Restore ${esc(p.title)}"><span class="chip-state">${state}</span><span>${esc(p.title)}</span><span>↺</span></button>`;
+  }).join('');
+
+  menuBtn.textContent = inactive.length ? `Panes (${inactive.length}) ▾` : 'Panes ▾';
+  menu.innerHTML = PANE_META.map(p => {
+    const w = document.getElementById(p.id);
+    const isClosed = !!dockState.closed[p.id];
+    const isMin = !isClosed && !!dockState.minimized[p.id];
+    const isFloat = !isClosed && w && w.classList.contains('floating');
+    const stateLabel = isClosed ? 'Closed' : isMin ? 'Minimized' : isFloat ? 'Floating' : 'Open';
+    const pillCls = isClosed || isMin ? 'p-obs' : 'p-att';
+    const actions = isClosed
+      ? `<button type="button" class="win-btn" onclick="restorePane('${p.id}')">Reopen</button>`
+      : isMin
+        ? `<button type="button" class="win-btn" onclick="restorePane('${p.id}')">Restore</button><button type="button" class="win-btn win-close-btn" onclick="closePane('${p.id}')">Close</button>`
+        : `<button type="button" class="win-btn" onclick="toggleMinimize('${p.id}')">Minimize</button><button type="button" class="win-btn win-close-btn" onclick="closePane('${p.id}')">Close</button>`;
+    return `<div class="panes-menu-item" role="menuitem">
+      <div class="panes-menu-meta"><span class="pill ${pillCls}">${stateLabel}</span><span class="panes-menu-title">${esc(p.title)}</span></div>
+      <div class="panes-menu-actions">${actions}</div>
+    </div>`;
+  }).join('') + `<div class="panes-menu-sep"></div>
+    <div class="panes-menu-item">
+      <span style="color:#94A3B8">All Panes</span>
+      <div class="panes-menu-actions">
+        <button type="button" class="win-btn" onclick="restoreAllPanes(); closePanesMenu();">Restore All</button>
+        <button type="button" class="win-btn" onclick="resetDockLayout(); closePanesMenu();">Reset Layout</button>
+      </div>
+    </div>`;
+}
+
+function togglePanesMenu(e) {
+  e?.stopPropagation();
+  const menu = document.getElementById('panesMenu');
+  const btn = document.getElementById('panesMenuBtn');
+  const open = menu.hasAttribute('hidden');
+  if (open) {
+    renderPaneControls();
+    menu.removeAttribute('hidden');
+    btn.setAttribute('aria-expanded', 'true');
+  } else {
+    closePanesMenu();
+  }
+}
+
+function closePanesMenu() {
+  const menu = document.getElementById('panesMenu');
+  const btn = document.getElementById('panesMenuBtn');
+  if (menu && !menu.hasAttribute('hidden')) {
+    menu.setAttribute('hidden', '');
+    btn?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function dockToSavedZone(winId) {
+  const win = document.getElementById(winId);
+  const zone = VALID_ZONES.includes(dockState.zones[winId]) ? dockState.zones[winId] : DEFAULT_DOCK[winId];
+  const z = document.getElementById('zone-' + zone);
+  if (win && z && !win.classList.contains('floating')) z.appendChild(win);
+}
+
+function loadDock() {
+  dockState = readDockState();
+  for (const p of PANE_META) dockToSavedZone(p.id);
+  applyPaneStates();
+  updateDockGrid();
+  renderPaneControls();
+}
+
+function resetDockLayout() {
+  localStorage.removeItem('hil_dock_v1');
+  document.querySelectorAll('.win.floating').forEach(w => {
+    w.classList.remove('floating');
+    w.style.left = ''; w.style.top = '';
+  });
+  loadDock();
+}
+
+function toggleMinimize(winId) {
+  if (dockState.closed[winId]) {
+    delete dockState.closed[winId];
+    delete dockState.minimized[winId];
+    dockToSavedZone(winId);
+  } else if (dockState.minimized[winId]) {
+    delete dockState.minimized[winId];
+  } else {
+    dockState.minimized[winId] = true;
+  }
+  saveDockState();
+  applyPaneStates();
+  updateDockGrid();
+  renderPaneControls();
+}
+
+function closePane(winId) {
+  const w = document.getElementById(winId);
+  if (w && w.classList.contains('floating')) {
+    w.classList.remove('floating');
+    w.style.left = ''; w.style.top = '';
+  }
+  dockState.closed[winId] = true;
+  delete dockState.minimized[winId];
+  dockToSavedZone(winId);
+  saveDockState();
+  applyPaneStates();
+  updateDockGrid();
+  renderPaneControls();
+}
+
+function restorePane(winId) {
+  delete dockState.closed[winId];
+  delete dockState.minimized[winId];
+  dockToSavedZone(winId);
+  saveDockState();
+  applyPaneStates();
+  updateDockGrid();
+  renderPaneControls();
+}
+
+function restoreAllPanes() {
+  dockState.minimized = {};
+  dockState.closed = {};
+  for (const p of PANE_META) dockToSavedZone(p.id);
+  saveDockState();
+  applyPaneStates();
+  updateDockGrid();
+  renderPaneControls();
+}
+
+function toggleFloat(winId) {
+  const w = document.getElementById(winId);
+  if (!w) return;
+  if (w.classList.contains('floating')) {
+    w.classList.remove('floating');
+    w.style.left = ''; w.style.top = '';
+    dockToSavedZone(winId);
+  } else {
+    w.classList.add('floating');
+    w.style.left = '120px'; w.style.top = '80px';
+    document.body.appendChild(w);
+  }
+  updateDockGrid();
+  renderPaneControls();
+}
+
+// Drag & drop docking between zones
+document.querySelectorAll('.win').forEach(w => {
+  w.addEventListener('dragstart', e => {
+    e.dataTransfer.setData('text/plain', w.id);
+    w.classList.add('dragging');
+  });
+  w.addEventListener('dragend', () => w.classList.remove('dragging'));
+});
+document.querySelectorAll('.dock-zone').forEach(z => {
+  z.addEventListener('dragover', e => { e.preventDefault(); z.classList.add('drag-over'); });
+  z.addEventListener('dragleave', () => z.classList.remove('drag-over'));
+  z.addEventListener('drop', e => {
+    e.preventDefault();
+    z.classList.remove('drag-over');
+    const winId = e.dataTransfer.getData('text/plain');
+    const w = document.getElementById(winId);
+    if (!w) return;
+    w.classList.remove('floating');
+    w.style.left = ''; w.style.top = '';
+    z.appendChild(w);
+    dockState.zones[winId] = z.dataset.zone;
+    saveDockState();
+    updateDockGrid();
+    renderPaneControls();
+  });
+});
+
+// Resizable splitters
+const grid = document.getElementById('dockGrid');
+let dragSplit = null;
+document.getElementById('splitV').addEventListener('pointerdown', () => dragSplit = 'v');
+document.getElementById('splitH').addEventListener('pointerdown', () => dragSplit = 'h');
+window.addEventListener('pointerup', () => {
+  if (dragSplit) { dragSplit = null; saveDockState(); }
+});
+window.addEventListener('pointermove', e => {
+  if (!dragSplit) return;
+  if (dragSplit === 'v') {
+    dockState.leftWidth = clampNum(e.clientX, 160, 420, DEFAULT_LEFT_WIDTH);
+  } else {
+    dockState.bottomHeight = clampNum(window.innerHeight - e.clientY, 120, 420, DEFAULT_BOTTOM_HEIGHT);
+  }
+  updateDockGrid();
+});
+
+document.addEventListener('click', e => {
+  if (!e.target.closest('.panes-menu-wrap')) closePanesMenu();
+});
+
+function setStageMode(mode) {
+  ['modeSplit','modeUart','modeTwin'].forEach(id => document.getElementById(id).classList.remove('active'));
+  document.getElementById(mode === 'split' ? 'modeSplit' : mode === 'uart' ? 'modeUart' : 'modeTwin').classList.add('active');
+  document.getElementById('twinSection').style.display = mode === 'uart' ? 'none' : 'block';
+  document.getElementById('uartSection').style.display = mode === 'twin' ? 'none' : 'block';
+}
+
+function copyMcp() {
+  const json = JSON.stringify({ mcpServers: { "ai-hil": { url: "http://127.0.0.1:7420/mcp" } } });
+  navigator.clipboard?.writeText(json);
+  const b = document.getElementById('copyMcpBtn');
+  b.textContent = 'Copied MCP JSON ✓';
+  setTimeout(() => { b.textContent = '127.0.0.1:7420/mcp · Copy JSON'; }, 1500);
+}
+
+function confirmCold() {
+  const btn = document.getElementById('coldBtn');
+  if (!coldArmed) {
+    coldArmed = true;
+    btn.textContent = 'Confirm Cold Reset?';
+    setTimeout(() => { coldArmed = false; btn.innerHTML = 'Cold (D3) <span style="color:#94A3B8">Alt+C</span>'; }, 3000);
+  } else {
+    coldArmed = false;
+    btn.innerHTML = 'Cold (D3) <span style="color:#94A3B8">Alt+C</span>';
+    callTool('reset_target', { mode: 'cold' });
+  }
+}
+
 async function callTool(tool, arguments) {
+  if (tool === 'reset_target') {
+    const w = document.getElementById(arguments.mode === 'cold' ? 'wireD3' : 'wireD2');
+    const dot = document.getElementById(arguments.mode === 'cold' ? 'dotD3' : 'dotD2');
+    w?.classList.add('wire-glow'); dot?.classList.add('glow-amber');
+    setTimeout(() => { w?.classList.remove('wire-glow'); dot?.classList.remove('glow-amber'); }, 450);
+  }
   await fetch('/api/tool', { method: 'POST', body: JSON.stringify({ tool, arguments }) });
   await refresh();
 }
-async function sendUart() {
-  const port = document.getElementById('uartPort').value || 'COM9';
-  const data = document.getElementById('uartTx').value;
-  if (!data) return;
-  await callTool('write_uart', { port, data, append_newline: true, read_ms: 500 });
-  document.getElementById('uartTx').value = '';
+async function attachPort(port) {
+  await fetch('/api/uart/attach', { method: 'POST', body: JSON.stringify({ port, baud_rate: 115200 }) });
+  await refresh();
 }
-async function readUart() {
-  const port = document.getElementById('uartPort').value || 'COM9';
-  await callTool('read_uart', { port, duration_ms: 1500 });
+async function yieldPort(port) {
+  await fetch('/api/uart/yield', { method: 'POST', body: JSON.stringify({ port }) });
+  await refresh();
 }
+async function yieldAll() {
+  await fetch('/api/uart/yield-all', { method: 'POST' });
+  await refresh();
+}
+async function sendTx(port) {
+  const inp = document.getElementById('tx-' + port);
+  if (!inp || !inp.value) return;
+  const data = inp.value; inp.value = '';
+  await callTool('write_uart', { port, data, append_newline: true, read_ms: 400 });
+}
+
+function setFilter(f, btn) {
+  tlFilter = f;
+  btn.parentElement.querySelectorAll('.win-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  if (lastStatus) renderTimeline(lastStatus);
+}
+
+function renderUarts(d) {
+  const gridEl = document.getElementById('uartGrid');
+  gridEl.className = focusedPort ? 'uart-grid focus-one' : 'uart-grid';
+  const attachedMap = d.attached_uarts || {};
+  const anyAttached = Object.keys(attachedMap).length > 0;
+  document.getElementById('yieldAllBtn').style.display = anyAttached ? 'inline-block' : 'none';
+
+  const events = d.uart_events || [];
+  const logs = d.tool_logs || [];
+
+  gridEl.innerHTML = UARTS.filter(u => !focusedPort || focusedPort === u.port).map(u => {
+    const isAtt = !!attachedMap[u.port];
+    const paneCls = isAtt ? 'uart-pane pane-att' : 'uart-pane pane-obs';
+    const pill = isAtt ? '<span class="pill p-att">ATTACHED · LOCKED</span>' : '<span class="pill p-obs">OBSERVER · FREE</span>';
+    const btn = isAtt
+      ? `<button class="win-btn yield" onclick="yieldPort('${u.port}')">Yield</button>`
+      : `<button class="win-btn" onclick="attachPort('${u.port}')">Attach</button>`;
+    const focusBtn = `<button class="win-btn" onclick="focusedPort = focusedPort==='${u.port}'?null:'${u.port}'; renderUarts(lastStatus);">${focusedPort==='${u.port}'?'2x2':'1x'}</button>`;
+
+    const lines = isAtt ? attachedMap[u.port] : events.filter(e => e.port === u.port).map(e => `${e.direction==='TX'?'>>':'<<'} ${e.text}`);
+    const markers = logs.filter(l => l.tool === 'reset_target').slice(-2).map(l => `<div class="marker">── ${new Date(l.timestamp_ms).toLocaleTimeString()} · ${l.source} ${l.tool}(${l.params?.mode||''}) ${l.duration_ms}ms ──</div>`).join('');
+
+    const body = lines.length
+      ? markers + lines.map(l => `<div>${esc(l)}</div>`).join('')
+      : markers + `<span style="color:#64748B;">(${isAtt ? 'listening...' : 'non-locking · external tools can own ' + u.port})</span>`;
+
+    const foot = isAtt
+      ? `<input id="tx-${u.port}" placeholder="Send TX to ${u.port}..." onkeydown="if(event.key==='Enter')sendTx('${u.port}')" style="flex:1"><button class="win-btn" onclick="sendTx('${u.port}')">Send</button>`
+      : `<span style="color:#64748B;font-size:10.5px;">Attach to lock &amp; send TX</span>`;
+
+    return `<div class="${paneCls}">
+      <div class="uart-head"><span class="mono">${u.port} · ${u.label}</span><div style="display:flex;gap:4px;align-items:center;">${pill}${btn}${focusBtn}</div></div>
+      <div class="uart-log mono">${body}</div>
+      <div class="uart-foot">${foot}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderTimeline(d) {
+  const listEl = document.getElementById('tlList');
+  const logs = [...(d.tool_logs || [])].reverse().filter(l => tlFilter === 'all' || l.source === tlFilter);
+  if (!logs.length) { listEl.innerHTML = '<div style="color:#64748B;padding:6px;">No tool calls recorded yet.</div>'; return; }
+  listEl.innerHTML = logs.map(l => `
+    <div class="tl-row ${selectedLogId === l.id ? 'sel' : ''}" onclick="selectedLogId=${l.id}; renderTimeline(lastStatus);">
+      <span class="mono" style="color:#94A3B8">${new Date(l.timestamp_ms).toLocaleTimeString()}</span>
+      <span class="pill p-obs">${esc(l.source)}</span>
+      <span class="mono">${esc(l.tool)}</span>
+      <span class="mono" style="color:#94A3B8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(JSON.stringify(l.params))}</span>
+      <span class="mono" style="color:${l.ok ? '#10B981' : '#EF4444'}">${l.duration_ms}ms</span>
+    </div>
+  `).join('');
+  const sel = logs.find(l => l.id === selectedLogId) || logs[0];
+  document.getElementById('tlInspector').textContent = JSON.stringify({ params: sel.params, result: sel.result }, null, 2);
+}
+
+function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+async function refresh() {
+  const r = await fetch('/api/status');
+  const d = await r.json();
+  lastStatus = d;
+  document.getElementById('boardName').textContent = `${d.board.display_name} (${d.board.soc})`;
+  document.getElementById('portsList').textContent = d.ports.length ? d.ports.join('\n') : 'No COM ports';
+  renderUarts(d);
+  renderTimeline(d);
+}
+
+window.addEventListener('keydown', e => {
+  if (e.altKey && e.key.toLowerCase() === 'w') { e.preventDefault(); callTool('reset_target', { mode: 'warm' }); }
+  if (e.altKey && e.key.toLowerCase() === 'c') { e.preventDefault(); confirmCold(); }
+  if (e.altKey && e.key.toLowerCase() === 'y') { e.preventDefault(); yieldAll(); }
+  if (e.altKey && ['1','2','3','4'].includes(e.key)) { e.preventDefault(); focusedPort = UARTS[Number(e.key)-1].port; renderUarts(lastStatus); }
+  if (e.key === 'Escape') {
+    const menu = document.getElementById('panesMenu');
+    if (menu && !menu.hasAttribute('hidden')) { closePanesMenu(); return; }
+    if (focusedPort) { focusedPort = null; renderUarts(lastStatus); }
+  }
+});
+
+loadDock();
 refresh();
 setInterval(refresh, 800);
 </script>
 </body>
 </html>
-"#;
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::INDEX_HTML;
+
+    #[test]
+    fn studio_html_has_pane_minimize_close_and_restore_controls() {
+        for win_id in ["win-rails", "win-stage", "win-timeline"] {
+            assert!(
+                INDEX_HTML.contains(&format!("toggleMinimize('{win_id}')")),
+                "missing minimize control for {win_id}"
+            );
+            assert!(
+                INDEX_HTML.contains(&format!("closePane('{win_id}')")),
+                "missing close control for {win_id}"
+            );
+        }
+        assert!(INDEX_HTML.contains("id=\"panesMenuBtn\""));
+        assert!(INDEX_HTML.contains("id=\"panesMenu\""));
+        assert!(INDEX_HTML.contains("id=\"restoreBar\""));
+        assert!(INDEX_HTML.contains("restoreAllPanes()"));
+        assert!(INDEX_HTML.contains("resetDockLayout()"));
+        assert!(INDEX_HTML.contains("hil_dock_v1"));
+    }
+}
