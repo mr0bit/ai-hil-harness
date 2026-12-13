@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use hil_core::{PluginRegistry, ResetOrchestrator};
-use hil_mcp::McpServer;
+use hil_mcp::{find_uart_busy_processes, force_kill_pid, BusyProcessInfo, McpServer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -16,10 +16,167 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 
 const MAX_PANE_LINES: usize = 400;
+const MAX_STREAM_CHUNKS: usize = 2000;
+const MAX_STREAM_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize)]
+struct StreamChunk {
+    seq: u64,
+    text: String,
+}
+
+#[derive(Default)]
+struct UartStreamBuffer {
+    next_seq: u64,
+    rx_bytes: u64,
+    total_bytes: usize,
+    generation: u64,
+    chunks: VecDeque<StreamChunk>,
+}
+
+impl UartStreamBuffer {
+    fn push_text(&mut self, text: String) -> Option<StreamChunk> {
+        if text.is_empty() {
+            return None;
+        }
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        self.total_bytes += text.len();
+        let chunk = StreamChunk { seq, text };
+        self.chunks.push_back(chunk.clone());
+        while self.chunks.len() > MAX_STREAM_CHUNKS
+            || (self.total_bytes > MAX_STREAM_BYTES && self.chunks.len() > 1)
+        {
+            if let Some(old) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.text.len());
+            }
+        }
+        Some(chunk)
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+        self.generation += 1;
+    }
+
+    fn snapshot(&self) -> UartStreamSnapshot {
+        UartStreamSnapshot {
+            seq: self.next_seq,
+            generation: self.generation,
+            rx_bytes: self.rx_bytes,
+            chunks: self.chunks.iter().cloned().collect(),
+        }
+    }
+
+    fn lines_snapshot(&self, max_lines: usize) -> Vec<String> {
+        let mut combined = String::with_capacity(self.total_bytes);
+        for c in &self.chunks {
+            combined.push_str(&c.text);
+        }
+        let mut lines: Vec<String> = combined
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect();
+        if lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        if lines.len() > max_lines {
+            lines.drain(..lines.len() - max_lines);
+        }
+        lines
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct UartStreamSnapshot {
+    seq: u64,
+    generation: u64,
+    rx_bytes: u64,
+    chunks: Vec<StreamChunk>,
+}
+
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.pending[..valid_up_to]) {
+                            out.push_str(valid);
+                        }
+                    }
+                    if let Some(error_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..valid_up_to + error_len);
+                    } else {
+                        if valid_up_to > 0 {
+                            self.pending.drain(..valid_up_to);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn flush_lossy(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+fn normalize_tx_bytes(data: &str, eol: &str, raw: bool) -> Vec<u8> {
+    if raw {
+        return data.as_bytes().to_vec();
+    }
+    let target_eol = if eol.eq_ignore_ascii_case("lf") {
+        "\n"
+    } else {
+        "\r\n"
+    };
+    let lf_norm = data.replace("\r\n", "\n").replace('\r', "\n");
+    let mut normalized = if target_eol == "\r\n" {
+        lf_norm.replace('\n', "\r\n")
+    } else {
+        lf_norm
+    };
+    if !normalized.ends_with(target_eol) {
+        normalized.push_str(target_eol);
+    }
+    normalized.into_bytes()
+}
+
+#[derive(Clone, Debug)]
+enum WsUartEvent {
+    Rx(StreamChunk),
+    Cleared(u64),
+    Detached,
+}
 
 struct AttachedUart {
     running: Arc<AtomicBool>,
-    lines: Arc<StdMutex<VecDeque<String>>>,
+    stream: Arc<StdMutex<UartStreamBuffer>>,
+    tx_sender: std::sync::mpsc::Sender<Vec<u8>>,
+    broadcast_tx: tokio::sync::broadcast::Sender<WsUartEvent>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -180,6 +337,44 @@ fn default_baud() -> u32 {
     115_200
 }
 
+#[derive(Deserialize)]
+struct UartTxReq {
+    port: String,
+    data: String,
+    #[serde(default = "default_eol")]
+    eol: String,
+    #[serde(default)]
+    raw: bool,
+}
+
+fn default_eol() -> String {
+    "crlf".to_string()
+}
+
+#[derive(Deserialize)]
+struct UartClearReq {
+    port: String,
+}
+
+#[derive(Deserialize)]
+struct ForceKillReq {
+    port: String,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    reattach: bool,
+    #[serde(default = "default_baud")]
+    baud_rate: u32,
+}
+
+fn is_port_busy_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("access is denied")
+        || lower.contains("busy")
+        || lower.contains("in use")
+        || lower.contains("permission")
+}
+
 impl AppState {
     fn attach_uart(&self, port_name: &str, baud: u32) -> Result<()> {
         let mut map = self
@@ -192,58 +387,114 @@ impl AppState {
             }
         }
 
-        let lines = Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_PANE_LINES)));
+        let stream = Arc::new(StdMutex::new(UartStreamBuffer::default()));
         let running = Arc::new(AtomicBool::new(true));
+        let (tx_sender, tx_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (broadcast_tx, _) = tokio::sync::broadcast::channel::<WsUartEvent>(1024);
 
         let mut port = serialport::new(port_name, baud)
-            .timeout(Duration::from_millis(100))
+            .timeout(Duration::from_millis(25))
             .open()
             .map_err(|e| anyhow::anyhow!("Failed to attach {}: {}", port_name, e))?;
         let _ = port.write_data_terminal_ready(true);
         let _ = port.write_request_to_send(true);
 
-        let lines_bg = lines.clone();
+        let stream_bg = stream.clone();
         let running_bg = running.clone();
+        let bcast_bg = broadcast_tx.clone();
         std::thread::spawn(move || {
-            let mut raw = [0u8; 256];
-            let mut pending = String::new();
+            let mut raw = [0u8; 512];
+            let mut decoder = Utf8StreamDecoder::default();
             while running_bg.load(Ordering::SeqCst) {
+                while let Ok(tx_bytes) = tx_rx.try_recv() {
+                    let _ = port.write_all(&tx_bytes);
+                    let _ = port.flush();
+                }
                 match port.read(&mut raw) {
                     Ok(0) => {}
                     Ok(n) => {
-                        let text = String::from_utf8_lossy(&raw[..n]);
-                        for ch in text.chars() {
-                            if ch == '\n' {
-                                let clean = pending.trim_end_matches('\r').to_string();
-                                pending.clear();
-                                push_pane_line(&lines_bg, clean);
-                            } else if ch != '\r' {
-                                pending.push(ch);
-                            }
-                        }
-                        if !pending.is_empty() {
-                            push_pane_line(&lines_bg, std::mem::take(&mut pending));
+                        let text = decoder.push_bytes(&raw[..n]);
+                        let chunk_opt = if let Ok(mut guard) = stream_bg.lock() {
+                            guard.rx_bytes += n as u64;
+                            guard.push_text(text)
+                        } else {
+                            None
+                        };
+                        if let Some(chunk) = chunk_opt {
+                            let _ = bcast_bg.send(WsUartEvent::Rx(chunk));
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                        if !pending.is_empty() {
-                            push_pane_line(&lines_bg, std::mem::take(&mut pending));
-                        }
-                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                     Err(_) => break,
                 }
             }
+            let tail = decoder.flush_lossy();
+            if !tail.is_empty() {
+                let chunk_opt = if let Ok(mut guard) = stream_bg.lock() {
+                    guard.push_text(tail)
+                } else {
+                    None
+                };
+                if let Some(chunk) = chunk_opt {
+                    let _ = bcast_bg.send(WsUartEvent::Rx(chunk));
+                }
+            }
             running_bg.store(false, Ordering::SeqCst);
+            let _ = bcast_bg.send(WsUartEvent::Detached);
         });
 
-        map.insert(port_name.to_string(), AttachedUart { running, lines });
+        map.insert(
+            port_name.to_string(),
+            AttachedUart {
+                running,
+                stream,
+                tx_sender,
+                broadcast_tx,
+            },
+        );
         Ok(())
+    }
+
+    fn tx_uart(&self, port_name: &str, data: &str, eol: &str, raw: bool) -> Result<usize> {
+        let tx_sender = {
+            let map = self
+                .attached_uarts
+                .lock()
+                .map_err(|_| anyhow::anyhow!("UART map poisoned"))?;
+            let entry = map
+                .get(port_name)
+                .filter(|e| e.running.load(Ordering::SeqCst))
+                .ok_or_else(|| anyhow::anyhow!("Port {} is not attached", port_name))?;
+            entry.tx_sender.clone()
+        };
+        let bytes = normalize_tx_bytes(data, eol, raw);
+        let len = bytes.len();
+        tx_sender
+            .send(bytes.clone())
+            .map_err(|_| anyhow::anyhow!("Port {} TX channel closed", port_name))?;
+        self.mcp.record_uart(port_name, "TX", &bytes);
+        Ok(len)
+    }
+
+    fn clear_uart(&self, port_name: &str) {
+        if let Ok(map) = self.attached_uarts.lock() {
+            if let Some(entry) = map.get(port_name) {
+                let gen_opt = entry.stream.lock().ok().map(|mut guard| {
+                    guard.clear();
+                    guard.generation
+                });
+                if let Some(generation) = gen_opt {
+                    let _ = entry.broadcast_tx.send(WsUartEvent::Cleared(generation));
+                }
+            }
+        }
     }
 
     fn yield_uart(&self, port_name: &str) {
         if let Ok(mut map) = self.attached_uarts.lock() {
             if let Some(entry) = map.remove(port_name) {
                 entry.running.store(false, Ordering::SeqCst);
+                let _ = entry.broadcast_tx.send(WsUartEvent::Detached);
             }
         }
         std::thread::sleep(Duration::from_millis(120));
@@ -253,6 +504,7 @@ impl AppState {
         if let Ok(mut map) = self.attached_uarts.lock() {
             for (_, entry) in map.drain() {
                 entry.running.store(false, Ordering::SeqCst);
+                let _ = entry.broadcast_tx.send(WsUartEvent::Detached);
             }
         }
         std::thread::sleep(Duration::from_millis(120));
@@ -264,11 +516,25 @@ impl AppState {
             for (port, entry) in map.iter() {
                 if entry.running.load(Ordering::SeqCst) {
                     let lines = entry
-                        .lines
+                        .stream
                         .lock()
-                        .map(|g| g.iter().cloned().collect())
+                        .map(|g| g.lines_snapshot(MAX_PANE_LINES))
                         .unwrap_or_default();
                     out.insert(port.clone(), lines);
+                }
+            }
+        }
+        out
+    }
+
+    fn attached_streams_snapshot(&self) -> HashMap<String, UartStreamSnapshot> {
+        let mut out = HashMap::new();
+        if let Ok(map) = self.attached_uarts.lock() {
+            for (port, entry) in map.iter() {
+                if entry.running.load(Ordering::SeqCst) {
+                    if let Ok(guard) = entry.stream.lock() {
+                        out.insert(port.clone(), guard.snapshot());
+                    }
                 }
             }
         }
@@ -336,7 +602,11 @@ impl AppState {
 
         let has_verified_line = |lines: &[String]| {
             lines.iter().any(|l| {
-                l.contains("Hello World!") || (l.contains("Sciserver") && l.contains("PASSED"))
+                l.contains("Hello World!")
+                    || (l.contains("Sciserver") && l.contains("PASSED"))
+                    || l.contains("AM62x HIL Command Shim")
+                    || l.contains("m4f>")
+                    || l.contains("r5f>")
             })
         };
 
@@ -725,15 +995,6 @@ async fn run_boot_pipeline(state: Arc<AppState>, req: BootReq) {
     }
 }
 
-fn push_pane_line(lines: &Arc<StdMutex<VecDeque<String>>>, line: String) {
-    if let Ok(mut guard) = lines.lock() {
-        if guard.len() >= MAX_PANE_LINES {
-            guard.pop_front();
-        }
-        guard.push_back(line);
-    }
-}
-
 pub async fn run_server(
     profile_path: PathBuf,
     bind_addr: String,
@@ -808,6 +1069,32 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
+
+    if method == "GET" && (path == "/ws/uart" || path.starts_with("/ws/uart?")) {
+        let mut upgrade_ws = false;
+        let mut ws_key: Option<String> = None;
+        for line in req_head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("Upgrade") && v.trim().eq_ignore_ascii_case("websocket") {
+                    upgrade_ws = true;
+                } else if k.eq_ignore_ascii_case("Sec-WebSocket-Key") {
+                    ws_key = Some(v.trim().to_string());
+                }
+            }
+        }
+        let (port, since) = parse_ws_uart_query(path);
+        if !upgrade_ws || ws_key.is_none() || port.is_empty() {
+            return write_http(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                "Invalid WebSocket upgrade request",
+            )
+            .await;
+        }
+        return handle_uart_ws(stream, state, port, since, &ws_key.unwrap()).await;
+    }
+
     let body_bytes = &buf[header_end..buf.len().min(header_end + content_len)];
     let body = String::from_utf8_lossy(body_bytes);
 
@@ -840,6 +1127,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 "tool_logs": state.mcp.tool_logs(),
                 "uart_events": state.mcp.uart_events(),
                 "attached_uarts": state.attached_snapshot(),
+                "uart_streams": state.attached_streams_snapshot(),
                 "boot_pipeline": boot_pipeline,
             });
             ("200 OK", "application/json", json.to_string())
@@ -903,12 +1191,132 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             });
             match state.attach_uart(&req.port, req.baud_rate) {
                 Ok(()) => ("200 OK", "application/json", r#"{"ok":true}"#.to_string()),
-                Err(e) => (
-                    "500 Internal Server Error",
-                    "application/json",
-                    serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
-                ),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if is_port_busy_error(&msg) {
+                        "409 Conflict"
+                    } else {
+                        "500 Internal Server Error"
+                    };
+                    (
+                        status,
+                        "application/json",
+                        serde_json::json!({"ok":false,"error":msg}).to_string(),
+                    )
+                }
             }
+        }
+        ("POST", "/api/uart/force-kill") => {
+            let req: ForceKillReq = match serde_json::from_str(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                    )
+                    .await;
+                }
+            };
+            let t0 = Instant::now();
+            if state.attached_snapshot().contains_key(&req.port) {
+                state.yield_uart(&req.port);
+            }
+            let port_for_task = req.port.clone();
+            let target_pid = req.pid;
+            let kill_res = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<BusyProcessInfo>, Vec<String>)> {
+                    let targets = if let Some(pid) = target_pid {
+                        if pid == std::process::id() || pid == 0 {
+                            anyhow::bail!("Refusing to kill protected PID {}", pid);
+                        }
+                        let found = find_uart_busy_processes(&port_for_task).unwrap_or_default();
+                        if let Some(info) = found.into_iter().find(|p| p.pid == pid) {
+                            vec![info]
+                        } else {
+                            vec![BusyProcessInfo {
+                                pid,
+                                name: format!("pid-{}", pid),
+                                command_line: String::new(),
+                            }]
+                        }
+                    } else {
+                        find_uart_busy_processes(&port_for_task)?
+                    };
+                    let mut killed = Vec::new();
+                    let mut errors = Vec::new();
+                    for proc_info in targets {
+                        match force_kill_pid(proc_info.pid) {
+                            Ok(()) => killed.push(proc_info),
+                            Err(e) => errors.push(e.to_string()),
+                        }
+                    }
+                    Ok((killed, errors))
+                },
+            )
+            .await;
+
+            let (killed, mut errors) = match kill_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => (Vec::new(), vec![e.to_string()]),
+                Err(e) => (Vec::new(), vec![e.to_string()]),
+            };
+
+            let mut attach_err: Option<String> = None;
+            if req.reattach {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Err(e) = state.attach_uart(&req.port, req.baud_rate) {
+                    attach_err = Some(e.to_string());
+                }
+            }
+            if let Some(ref ae) = attach_err {
+                errors.push(ae.clone());
+            }
+
+            let error_opt = if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("; "))
+            };
+            let ok = error_opt.is_none();
+
+            let resp_val = if let Some(ref err_msg) = error_opt {
+                serde_json::json!({
+                    "ok": ok,
+                    "port": req.port,
+                    "killed": killed,
+                    "error": err_msg,
+                })
+            } else {
+                serde_json::json!({
+                    "ok": ok,
+                    "port": req.port,
+                    "killed": killed,
+                })
+            };
+
+            state.mcp.record_tool_log(
+                "gui",
+                "force_kill_uart_busy",
+                serde_json::json!({
+                    "port": req.port,
+                    "pid": req.pid,
+                    "reattach": req.reattach,
+                }),
+                t0.elapsed().as_millis() as u64,
+                ok,
+                resp_val.clone(),
+            );
+
+            let status = if ok {
+                "200 OK"
+            } else if attach_err.as_deref().map(is_port_busy_error).unwrap_or(false) {
+                "409 Conflict"
+            } else {
+                "500 Internal Server Error"
+            };
+            (status, "application/json", resp_val.to_string())
         }
         ("POST", "/api/uart/yield") => {
             let req: PortReq = serde_json::from_str(&body).unwrap_or(PortReq {
@@ -920,6 +1328,48 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
         }
         ("POST", "/api/uart/yield-all") => {
             state.yield_all();
+            ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
+        }
+        ("POST", "/api/uart/tx") => {
+            let req: UartTxReq = match serde_json::from_str(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                    )
+                    .await;
+                }
+            };
+            match state.tx_uart(&req.port, &req.data, &req.eol, req.raw) {
+                Ok(bytes) => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({"ok":true,"bytes":bytes}).to_string(),
+                ),
+                Err(e) => (
+                    "409 Conflict",
+                    "application/json",
+                    serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/uart/clear") => {
+            let req: UartClearReq = match serde_json::from_str(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                    )
+                    .await;
+                }
+            };
+            state.clear_uart(&req.port);
             ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
         }
         ("POST", "/api/tool") => {
@@ -999,11 +1449,404 @@ async fn write_http(
     Ok(())
 }
 
+mod ws_rfc6455 {
+    use anyhow::Result;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const MAX_WS_PAYLOAD: usize = 4 * 1024 * 1024;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WsFrame {
+        pub opcode: u8,
+        pub payload: Vec<u8>,
+    }
+
+    fn sha1_digest(input: &[u8]) -> [u8; 20] {
+        let mut msg = input.to_vec();
+        let bit_len = (input.len() as u64).wrapping_mul(8);
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+
+        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for (i, word) in w.iter_mut().take(16).enumerate() {
+                let off = i * 4;
+                *word = u32::from_be_bytes([
+                    chunk[off],
+                    chunk[off + 1],
+                    chunk[off + 2],
+                    chunk[off + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    pub fn ws_accept_key(sec_websocket_key: &str) -> String {
+        let mut combined = String::with_capacity(sec_websocket_key.trim().len() + WS_GUID.len());
+        combined.push_str(sec_websocket_key.trim());
+        combined.push_str(WS_GUID);
+        let digest = sha1_digest(combined.as_bytes());
+        base64_encode(&digest)
+    }
+
+    pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
+        stream: &mut W,
+        opcode: u8,
+        payload: &[u8],
+    ) -> Result<()> {
+        let mut header = Vec::with_capacity(10);
+        header.push(0x80 | (opcode & 0x0F));
+        let len = payload.len();
+        if len < 126 {
+            header.push(len as u8);
+        } else if len <= u16::MAX as usize {
+            header.push(126);
+            header.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            header.push(127);
+            header.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        stream.write_all(&header).await?;
+        if !payload.is_empty() {
+            stream.write_all(payload).await?;
+        }
+        stream.flush().await?;
+        Ok(())
+    }
+
+    async fn read_single_frame<R: AsyncReadExt + Unpin>(
+        stream: &mut R,
+    ) -> Result<Option<(bool, u8, Vec<u8>)>> {
+        let mut hdr = [0u8; 2];
+        match stream.read_exact(&mut hdr).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let fin = (hdr[0] & 0x80) != 0;
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7F;
+
+        let payload_len: usize = match len_code {
+            0..=125 => len_code as usize,
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await?;
+                u16::from_be_bytes(ext) as usize
+            }
+            _ => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await?;
+                let len = u64::from_be_bytes(ext);
+                if len > MAX_WS_PAYLOAD as u64 {
+                    anyhow::bail!("WebSocket payload too large: {}", len);
+                }
+                len as usize
+            }
+        };
+
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            stream.read_exact(&mut m).await?;
+            Some(m)
+        } else {
+            None
+        };
+
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            stream.read_exact(&mut payload).await?;
+        }
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        Ok(Some((fin, opcode, payload)))
+    }
+
+    pub async fn read_ws_frame<R: AsyncReadExt + Unpin>(stream: &mut R) -> Result<Option<WsFrame>> {
+        loop {
+            let Some((fin, opcode, mut payload)) = read_single_frame(stream).await? else {
+                return Ok(None);
+            };
+            if opcode == 0x8 || opcode == 0x9 || opcode == 0xA || fin {
+                return Ok(Some(WsFrame { opcode, payload }));
+            }
+            // Fragmented data frame: accumulate continuation (0x0) frames until FIN.
+            loop {
+                let Some((cont_fin, cont_op, cont_payload)) = read_single_frame(stream).await? else {
+                    return Ok(None);
+                };
+                if cont_op == 0x8 || cont_op == 0x9 || cont_op == 0xA {
+                    // Return control frame immediately (caller handles Ping/Close/Pong).
+                    // Note: in practice browsers don't interleave control frames mid-TX.
+                    return Ok(Some(WsFrame {
+                        opcode: cont_op,
+                        payload: cont_payload,
+                    }));
+                }
+                if payload.len() + cont_payload.len() > MAX_WS_PAYLOAD {
+                    anyhow::bail!("WebSocket fragmented payload too large");
+                }
+                payload.extend_from_slice(&cont_payload);
+                if cont_fin {
+                    return Ok(Some(WsFrame { opcode, payload }));
+                }
+            }
+        }
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut bytes = Vec::with_capacity(s.len());
+    let raw = s.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    bytes.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if raw[i] == b'+' {
+            bytes.push(b' ');
+            i += 1;
+            continue;
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn parse_ws_uart_query(path: &str) -> (String, u64) {
+    let mut port = String::new();
+    let mut since = 0u64;
+    if let Some((_, query)) = path.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "port" {
+                    port = percent_decode(v);
+                } else if k == "since" {
+                    since = v.parse::<u64>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    (port, since)
+}
+
+async fn handle_uart_ws(
+    mut stream: TcpStream,
+    state: Arc<AppState>,
+    port: String,
+    since: u64,
+    ws_key: &str,
+) -> Result<()> {
+    let accept = ws_rfc6455::ws_accept_key(ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept
+    );
+    stream.write_all(handshake.as_bytes()).await?;
+    stream.flush().await?;
+
+    let attached_info = {
+        let Ok(map) = state.attached_uarts.lock() else {
+            let _ = ws_rfc6455::write_ws_frame(&mut stream, 0x1, br#"{"type":"detached"}"#).await;
+            let _ = ws_rfc6455::write_ws_frame(&mut stream, 0x8, &[]).await;
+            return Ok(());
+        };
+        if let Some(entry) = map.get(&port).filter(|e| e.running.load(Ordering::SeqCst)) {
+            let rx = entry.broadcast_tx.subscribe();
+            let snap = entry.stream.lock().ok().map(|guard| {
+                let chunks: Vec<StreamChunk> = guard
+                    .chunks
+                    .iter()
+                    .filter(|c| c.seq > since)
+                    .cloned()
+                    .collect();
+                (guard.generation, chunks)
+            });
+            snap.map(|(generation, chunks)| (rx, generation, chunks))
+        } else {
+            None
+        }
+    };
+
+    let Some((mut bcast_rx, generation, replay_chunks)) = attached_info else {
+        let _ = ws_rfc6455::write_ws_frame(&mut stream, 0x1, br#"{"type":"detached"}"#).await;
+        let _ = ws_rfc6455::write_ws_frame(&mut stream, 0x8, &[]).await;
+        return Ok(());
+    };
+
+    let replay_msg = serde_json::json!({
+        "type": "replay",
+        "generation": generation,
+        "chunks": replay_chunks,
+    })
+    .to_string();
+    ws_rfc6455::write_ws_frame(&mut stream, 0x1, replay_msg.as_bytes()).await?;
+
+    let (mut ws_read, mut ws_write) = stream.into_split();
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<ws_rfc6455::WsFrame>(64);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(frame)) = ws_rfc6455::read_ws_frame(&mut ws_read).await {
+            if in_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            evt = bcast_rx.recv() => {
+                match evt {
+                    Ok(WsUartEvent::Rx(chunk)) => {
+                        let msg = serde_json::json!({
+                            "type": "rx",
+                            "seq": chunk.seq,
+                            "text": chunk.text,
+                        }).to_string();
+                        if ws_rfc6455::write_ws_frame(&mut ws_write, 0x1, msg.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(WsUartEvent::Cleared(gen_id)) => {
+                        let msg = serde_json::json!({
+                            "type": "clear",
+                            "generation": gen_id,
+                        }).to_string();
+                        if ws_rfc6455::write_ws_frame(&mut ws_write, 0x1, msg.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(WsUartEvent::Detached) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let _ = ws_rfc6455::write_ws_frame(&mut ws_write, 0x1, br#"{"type":"detached"}"#).await;
+                        let _ = ws_rfc6455::write_ws_frame(&mut ws_write, 0x8, &[]).await;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                }
+            }
+            frame_opt = in_rx.recv() => {
+                let Some(frame) = frame_opt else {
+                    break;
+                };
+                match frame.opcode {
+                    0x8 => {
+                        let _ = ws_rfc6455::write_ws_frame(&mut ws_write, 0x8, &[]).await;
+                        break;
+                    }
+                    0x9 => {
+                        if ws_rfc6455::write_ws_frame(&mut ws_write, 0xA, &frame.payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    0xA => {}
+                    0x1 => {
+                        if let Ok(text) = std::str::from_utf8(&frame.payload) {
+                            if let Ok(val) = serde_json::from_str::<Value>(text) {
+                                if val.get("type").and_then(Value::as_str) == Some("tx") || val.get("data").is_some() {
+                                    let data = val.get("data").and_then(Value::as_str).unwrap_or("");
+                                    let eol = val.get("eol").and_then(Value::as_str).unwrap_or("crlf");
+                                    let raw = val.get("raw").and_then(Value::as_bool).unwrap_or(false);
+                                    let _ = state.tx_uart(&port, data, eol, raw);
+                                }
+                            } else {
+                                let _ = state.tx_uart(&port, text, "crlf", false);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
+    Ok(())
+}
+
 const INDEX_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>ai-hil-harness Studio</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
+<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
 <style>
   * { box-sizing: border-box; }
   html, body {
@@ -1069,6 +1912,17 @@ const INDEX_HTML: &str = r##"<!doctype html>
   }
   .win-actions { display: flex; gap: 4px; align-items: center; }
   .win-btn { padding: 1px 6px; font-size: 10px; border-radius: 4px; }
+  .win-btn.danger { border-color: rgba(239,68,68,0.45); color: #FCA5A5; }
+  .win-btn.danger:hover { background: #7F1D1D; border-color: #EF4444; color: #FEE2E2; }
+  .win-btn.highlight { background: #991B1B; border-color: #F87171; color: #FEF2F2; box-shadow: 0 0 8px rgba(239,68,68,0.45); }
+  .uart-err-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    padding: 4px 8px; background: rgba(127,29,29,0.55); border-bottom: 1px solid rgba(239,68,68,0.45);
+    color: #FECACA; font-size: 10.5px;
+  }
+  .uart-err-banner.info {
+    background: rgba(6,78,59,0.45); border-bottom-color: rgba(16,185,129,0.45); color: #A7F3D0;
+  }
   .win-btn.win-close-btn:hover { background: #7F1D1D; border-color: #EF4444; color: #FCA5A5; }
   .win-btn.win-min-btn.active { background: #0C4A6E; color: #7DD3FC; border-color: #0284C7; }
   .win-body { flex: 1; min-height: 0; overflow: auto; padding: 8px; }
@@ -1173,20 +2027,33 @@ const INDEX_HTML: &str = r##"<!doctype html>
     min-width: 0; min-height: 110px; display: flex; flex-direction: column;
     border-radius: 7px; background: #080A0F; overflow: hidden;
   }
+  .uart-pane:focus-within { box-shadow: 0 0 0 1px #38BDF8; }
   .pane-obs { border: 1px dashed rgba(255,255,255,0.16); }
   .pane-att { border: 1px solid #10B981; }
   .uart-head {
     background: #111622; padding: 5px 8px; display: flex; justify-content: space-between; align-items: center;
-    border-bottom: 1px solid rgba(255,255,255,0.07); font-size: 11px; gap: 6px;
+    border-bottom: 1px solid rgba(255,255,255,0.07); font-size: 11px; gap: 6px; flex-wrap: wrap;
   }
   .pill { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; }
   .p-obs { background: #1E293B; color: #CBD5E1; border: 1px solid #475569; }
   .p-att { background: #064E3B; color: #6EE7B7; border: 1px solid #10B981; }
-  .uart-log {
-    flex: 1; min-height: 0; overflow: auto; padding: 7px 8px;
-    font-size: 11.5px; line-height: 1.5; color: #CBD5E1; white-space: pre-wrap; overflow-wrap: anywhere;
+  .p-ws { background: #0C4A6E; color: #38BDF8; border: 1px solid #0284C7; }
+  .uart-term-wrap {
+    flex: 1; min-height: 0; overflow: hidden; position: relative; background: #080A0F; padding: 4px 6px;
   }
-  .marker { color: #7DD3FC; font-size: 10px; user-select: none; margin: 2px 0; }
+  .uart-term-wrap .xterm { height: 100%; }
+  .fallback-term {
+    width: 100%; height: 100%; overflow: auto; outline: none;
+    font-family: "JetBrains Mono", "Cascadia Mono", "Consolas", "Segoe UI Emoji", ui-monospace, monospace;
+    font-size: 11.5px; line-height: 1.45; color: #E2E8F0; white-space: pre-wrap; word-break: break-word;
+    user-select: text; cursor: text;
+  }
+  .fallback-term:focus { outline: none; }
+  .fallback-line { min-height: 1.45em; }
+  .uart-eol-select {
+    background: #080A0F; color: #CBD5E1; border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 4px; padding: 1px 4px; font-size: 10px; font-family: inherit;
+  }
   .uart-foot {
     background: #111622; border-top: 1px solid rgba(255,255,255,0.07);
     padding: 4px 8px; display: flex; gap: 6px; align-items: center;
@@ -1214,7 +2081,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
       <span class="dot d-ok"></span>
       <span>ai-hil-harness Studio</span>
       <span id="boardName" class="mono" style="color:#94A3B8;font-size:11px;">AM62x-SK</span>
-      <button id="copyMcpBtn" onclick="copyMcp()">127.0.0.1:7420/mcp · Copy JSON</button>
+      <button id="copyMcpBtn" onclick="copyMcp()">/mcp · Copy JSON</button>
     </div>
     <div class="top-group">
       <button class="warm" onclick="callTool('reset_target',{mode:'warm'})">Warm (D2) <span style="color:#94A3B8">Alt+W</span></button>
@@ -1745,11 +2612,12 @@ function setStageMode(mode) {
 }
 
 function copyMcp() {
-  const json = JSON.stringify({ mcpServers: { "ai-hil": { url: "http://127.0.0.1:7420/mcp" } } });
+  const mcpUrl = `${location.origin}/mcp`;
+  const json = JSON.stringify({ mcpServers: { "ai-hil": { url: mcpUrl } } });
   navigator.clipboard?.writeText(json);
   const b = document.getElementById('copyMcpBtn');
   b.textContent = 'Copied MCP JSON ✓';
-  setTimeout(() => { b.textContent = '127.0.0.1:7420/mcp · Copy JSON'; }, 1500);
+  setTimeout(() => { b.textContent = `${location.host}/mcp · Copy JSON`; }, 1500);
 }
 
 function confirmCold() {
@@ -1775,23 +2643,530 @@ async function callTool(tool, arguments) {
   await fetch('/api/tool', { method: 'POST', body: JSON.stringify({ tool, arguments }) });
   await refresh();
 }
+function setUartBanner(port, msg, { isInfo = false, showRetry = false } = {}) {
+  const el = document.getElementById('err-' + port);
+  if (!el) return;
+  el.className = isInfo ? 'uart-err-banner info' : 'uart-err-banner';
+  el.style.display = 'flex';
+  el.innerHTML = '';
+  const span = document.createElement('span');
+  span.className = 'mono';
+  span.textContent = msg;
+  el.appendChild(span);
+  if (showRetry) {
+    const btn = document.createElement('button');
+    btn.className = 'win-btn highlight';
+    btn.textContent = 'Kill Busy & Retry';
+    btn.onclick = () => forceKillPort(port, true);
+    el.appendChild(btn);
+  }
+}
+function clearUartBanner(port) {
+  const el = document.getElementById('err-' + port);
+  if (!el) return;
+  el.style.display = 'none';
+  el.innerHTML = '';
+}
 async function attachPort(port) {
-  await fetch('/api/uart/attach', { method: 'POST', body: JSON.stringify({ port, baud_rate: 115200 }) });
+  clearUartBanner(port);
+  try {
+    const r = await fetch('/api/uart/attach', { method: 'POST', body: JSON.stringify({ port, baud_rate: 115200 }) });
+    let data = {};
+    try { data = await r.json(); } catch (_) {}
+    if (!r.ok || !data.ok) {
+      setUartBanner(port, 'Attach failed: ' + (data.error || ('HTTP ' + r.status)), { showRetry: true });
+    }
+  } catch (e) {
+    setUartBanner(port, 'Attach failed: ' + (e.message || e), { showRetry: true });
+  }
+  await refresh();
+}
+async function forceKillPort(port, reattach = true) {
+  const btn = document.getElementById('killbtn-' + port);
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/uart/force-kill', {
+      method: 'POST',
+      body: JSON.stringify({ port, reattach, baud_rate: 115200 })
+    });
+    let data = {};
+    try { data = await r.json(); } catch (_) {}
+    const killed = Array.isArray(data.killed) ? data.killed : [];
+    const killedSummary = killed.length
+      ? killed.map(p => `${p.name || 'proc'} #${p.pid}`).join(', ')
+      : 'none found';
+    if (r.ok && data.ok) {
+      setUartBanner(port, `Freed ${port} (killed: ${killedSummary})`, { isInfo: true });
+      setTimeout(() => clearUartBanner(port), 4500);
+    } else {
+      const errMsg = data.error || ('HTTP ' + r.status);
+      setUartBanner(port, `Force-kill (${killedSummary}) failed: ${errMsg}`, { showRetry: true });
+    }
+  } catch (e) {
+    setUartBanner(port, 'Force-kill failed: ' + (e.message || e), { showRetry: true });
+  } finally {
+    if (btn) btn.disabled = false;
+  }
   await refresh();
 }
 async function yieldPort(port) {
+  closeUartSocket(port);
   await fetch('/api/uart/yield', { method: 'POST', body: JSON.stringify({ port }) });
   await refresh();
 }
 async function yieldAll() {
+  for (const u of UARTS) closeUartSocket(u.port);
   await fetch('/api/uart/yield-all', { method: 'POST' });
   await refresh();
 }
-async function sendTx(port) {
-  const inp = document.getElementById('tx-' + port);
-  if (!inp || !inp.value) return;
-  const data = inp.value; inp.value = '';
-  await callTool('write_uart', { port, data, append_newline: true, read_ms: 400 });
+const UART_EOL_STORAGE_KEY = 'hil_uart_eol_v1';
+const uartTerms = {};
+const uartSockets = {};
+let uartPanesInitialized = false;
+
+function updateWsIndicator(port) {
+  const el = document.getElementById('ws-' + port);
+  if (!el) return;
+  const ws = uartSockets[port];
+  const live = !!(ws && ws.readyState === WebSocket.OPEN);
+  el.style.display = live ? 'inline-block' : 'none';
+}
+
+function closeUartSocket(port) {
+  const ws = uartSockets[port];
+  if (ws) {
+    delete uartSockets[port];
+    try { ws.close(); } catch (_) {}
+  }
+  updateWsIndicator(port);
+}
+
+function ensureUartSocket(port) {
+  const existing = uartSockets[port];
+  if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+    updateWsIndicator(port);
+    return;
+  }
+  const st = uartTerms[port];
+  const since = st ? (st.lastSeq || 0) : 0;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${location.host}/ws/uart?port=${encodeURIComponent(port)}&since=${since}`;
+  const ws = new WebSocket(url);
+  uartSockets[port] = ws;
+  ws.onopen = () => {
+    updateWsIndicator(port);
+  };
+  ws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+    const cur = uartTerms[port];
+    if (!cur) return;
+    if (msg.type === 'replay') {
+      if (typeof msg.generation === 'number' && msg.generation !== cur.generation) {
+        cur.term.clear();
+        cur.generation = msg.generation;
+        cur.lastSeq = 0;
+      }
+      for (const chunk of (msg.chunks || [])) {
+        if (chunk.seq > cur.lastSeq) {
+          cur.term.write(chunk.text);
+          cur.lastSeq = chunk.seq;
+        }
+      }
+    } else if (msg.type === 'rx') {
+      if (msg.seq > cur.lastSeq) {
+        cur.term.write(msg.text || '');
+        cur.lastSeq = msg.seq;
+      }
+    } else if (msg.type === 'clear') {
+      cur.term.clear();
+      cur.generation = typeof msg.generation === 'number' ? msg.generation : (cur.generation + 1);
+    } else if (msg.type === 'detached') {
+      closeUartSocket(port);
+    }
+  };
+  ws.onclose = () => {
+    if (uartSockets[port] === ws) {
+      delete uartSockets[port];
+    }
+    updateWsIndicator(port);
+  };
+  ws.onerror = () => {
+    updateWsIndicator(port);
+  };
+}
+
+function loadUartEols() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(UART_EOL_STORAGE_KEY) || '{}');
+    return (raw && typeof raw === 'object') ? raw : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function getUartEol(port) {
+  const map = loadUartEols();
+  return map[port] === 'lf' ? 'lf' : 'crlf';
+}
+
+function setUartEol(port, eol) {
+  const val = eol === 'lf' ? 'lf' : 'crlf';
+  const map = loadUartEols();
+  map[port] = val;
+  localStorage.setItem(UART_EOL_STORAGE_KEY, JSON.stringify(map));
+  if (uartTerms[port]) uartTerms[port].eol = val;
+}
+
+class FallbackPtyTerminal {
+  constructor(container) {
+    this.container = container;
+    this.el = document.createElement('div');
+    this.el.className = 'fallback-term';
+    this.el.tabIndex = 0;
+    this.container.appendChild(this.el);
+    this.lines = [[]];
+    this.row = 0;
+    this.col = 0;
+    this.fg = null;
+    this.bold = false;
+    this.escBuf = '';
+    this.inEsc = false;
+    this.maxScrollback = 2000;
+    this._onData = [];
+    this._renderPending = false;
+
+    this.el.addEventListener('keydown', e => {
+      if (e.altKey || e.metaKey) return;
+      if (e.ctrlKey && e.key.toLowerCase() === 'c') {
+        const sel = window.getSelection()?.toString();
+        if (sel) return; // Allow copy when text is selected
+        e.preventDefault();
+        this._emit('\x03');
+        return;
+      }
+      if (e.ctrlKey && e.key.length === 1) {
+        const code = e.key.toUpperCase().charCodeAt(0) - 64;
+        if (code >= 1 && code <= 26) {
+          e.preventDefault();
+          this._emit(String.fromCharCode(code));
+          return;
+        }
+      }
+      let seq = null;
+      if (e.key === 'Enter') seq = '\r';
+      else if (e.key === 'Backspace') seq = '\x7f';
+      else if (e.key === 'Tab') seq = '\t';
+      else if (e.key === 'Escape') seq = '\x1b';
+      else if (e.key === 'ArrowUp') seq = '\x1b[A';
+      else if (e.key === 'ArrowDown') seq = '\x1b[B';
+      else if (e.key === 'ArrowRight') seq = '\x1b[C';
+      else if (e.key === 'ArrowLeft') seq = '\x1b[D';
+      else if (e.key === 'Home') seq = '\x1b[H';
+      else if (e.key === 'End') seq = '\x1b[F';
+      else if (e.key === 'Delete') seq = '\x1b[3~';
+      else if (e.key.length === 1 && !e.ctrlKey) seq = e.key;
+      if (seq !== null) {
+        e.preventDefault();
+        this._emit(seq);
+      }
+    });
+
+    this.el.addEventListener('paste', e => {
+      const txt = e.clipboardData?.getData('text');
+      if (txt) {
+        e.preventDefault();
+        this._emit(txt);
+      }
+    });
+  }
+
+  onData(cb) {
+    this._onData.push(cb);
+  }
+
+  _emit(data) {
+    for (const cb of this._onData) cb(data);
+  }
+
+  focus() {
+    this.el.focus();
+  }
+
+  clear() {
+    this.lines = [[]];
+    this.row = 0;
+    this.col = 0;
+    this.escBuf = '';
+    this.inEsc = false;
+    this._scheduleRender();
+  }
+
+  dispose() {
+    this.el.remove();
+  }
+
+  _applySgr(params) {
+    const codes = params === '' ? [0] : params.split(';').map(n => parseInt(n, 10) || 0);
+    const palette = {
+      30: '#475569', 31: '#F87171', 32: '#34D399', 33: '#FBBF24',
+      34: '#60A5FA', 35: '#C084FC', 36: '#22D3EE', 37: '#E2E8F0',
+      90: '#64748B', 91: '#FCA5A5', 92: '#6EE7B7', 93: '#FDE68A',
+      94: '#93C5FD', 95: '#D8B4FE', 96: '#67E8F9', 97: '#F8FAFC'
+    };
+    for (const c of codes) {
+      if (c === 0) { this.fg = null; this.bold = false; }
+      else if (c === 1) { this.bold = true; }
+      else if (c === 22) { this.bold = false; }
+      else if (c === 39) { this.fg = null; }
+      else if (palette[c]) { this.fg = palette[c]; }
+    }
+  }
+
+  write(text) {
+    if (!text) return;
+    for (const ch of text) {
+      if (this.inEsc) {
+        this.escBuf += ch;
+        if (this.escBuf.startsWith('[')) {
+          const code = ch.charCodeAt(0);
+          if (code >= 0x40 && code <= 0x7E && this.escBuf.length > 1) {
+            const body = this.escBuf.slice(1, -1);
+            if (ch === 'm') this._applySgr(body);
+            else if (ch === 'K') { this.lines[this.row].length = this.col; }
+            else if (ch === 'J' && body === '2') { this.lines = [[]]; this.row = 0; this.col = 0; }
+            this.inEsc = false;
+            this.escBuf = '';
+          } else if (this.escBuf.length > 32) {
+            this.inEsc = false;
+            this.escBuf = '';
+          }
+        } else if (this.escBuf.length >= 1) {
+          if (ch !== '[' && ch !== ']') {
+            this.inEsc = false;
+            this.escBuf = '';
+          } else if (this.escBuf.length > 64) {
+            this.inEsc = false;
+            this.escBuf = '';
+          }
+        }
+        continue;
+      }
+
+      if (ch === '\x1b') {
+        this.inEsc = true;
+        this.escBuf = '';
+      } else if (ch === '\r') {
+        this.col = 0;
+      } else if (ch === '\n') {
+        this.row += 1;
+        this.col = 0;
+        if (!this.lines[this.row]) this.lines[this.row] = [];
+        if (this.lines.length > this.maxScrollback) {
+          const drop = this.lines.length - this.maxScrollback;
+          this.lines.splice(0, drop);
+          this.row = Math.max(0, this.row - drop);
+        }
+      } else if (ch === '\b' || ch === '\x7f') {
+        if (this.col > 0) this.col -= 1;
+      } else if (ch === '\t') {
+        const nextTab = (Math.floor(this.col / 4) + 1) * 4;
+        while (this.col < nextTab) {
+          this.lines[this.row][this.col] = { ch: ' ', fg: null, bold: false };
+          this.col += 1;
+        }
+      } else {
+        this.lines[this.row][this.col] = { ch, fg: this.fg, bold: this.bold };
+        this.col += 1;
+      }
+    }
+    this._scheduleRender();
+  }
+
+  _scheduleRender() {
+    if (this._renderPending) return;
+    this._renderPending = true;
+    requestAnimationFrame(() => {
+      this._renderPending = false;
+      const nearBottom = (this.el.scrollHeight - this.el.scrollTop - this.el.clientHeight) < 36;
+      const frag = document.createDocumentFragment();
+      for (const cells of this.lines) {
+        const lineDiv = document.createElement('div');
+        lineDiv.className = 'fallback-line';
+        if (!cells.length) {
+          lineDiv.textContent = '';
+        } else {
+          let runText = '';
+          let runFg = cells[0]?.fg || null;
+          let runBold = !!cells[0]?.bold;
+          const flushRun = () => {
+            if (!runText) return;
+            if (!runFg && !runBold) {
+              lineDiv.appendChild(document.createTextNode(runText));
+            } else {
+              const span = document.createElement('span');
+              if (runFg) span.style.color = runFg;
+              if (runBold) span.style.fontWeight = '700';
+              span.textContent = runText;
+              lineDiv.appendChild(span);
+            }
+            runText = '';
+          };
+          for (const cell of cells) {
+            const c = cell || { ch: ' ', fg: null, bold: false };
+            if (c.fg !== runFg || !!c.bold !== runBold) {
+              flushRun();
+              runFg = c.fg;
+              runBold = !!c.bold;
+            }
+            runText += c.ch;
+          }
+          flushRun();
+        }
+        frag.appendChild(lineDiv);
+      }
+      this.el.replaceChildren(frag);
+      if (nearBottom) this.el.scrollTop = this.el.scrollHeight;
+    });
+  }
+}
+
+function queueUartTx(port, payload) {
+  const st = uartTerms[port];
+  if (!st) return Promise.resolve();
+  const ws = uartSockets[port];
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify({
+        type: 'tx',
+        data: payload.data,
+        eol: payload.eol,
+        raw: !!payload.raw
+      }));
+      return Promise.resolve();
+    } catch (_) {}
+  }
+  st.txChain = (st.txChain || Promise.resolve()).then(async () => {
+    try {
+      await fetch('/api/uart/tx', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    } catch (_) {}
+  });
+  return st.txChain;
+}
+
+async function clearUart(port) {
+  const st = uartTerms[port];
+  if (st) {
+    st.term.clear();
+    st.lastObsCount = 0;
+  }
+  await fetch('/api/uart/clear', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ port })
+  });
+  await refresh();
+}
+
+function createTerminalInstance(wrapEl) {
+  if (typeof window.Terminal === 'function') {
+    const term = new window.Terminal({
+      cursorBlink: true,
+      fontSize: 11.5,
+      fontFamily: '"JetBrains Mono", "Cascadia Mono", "Consolas", "Segoe UI Emoji", ui-monospace, monospace',
+      scrollback: 2000,
+      convertEol: true,
+      theme: {
+        background: '#080A0F',
+        foreground: '#E2E8F0',
+        cursor: '#38BDF8',
+        selectionBackground: 'rgba(56, 189, 248, 0.3)'
+      }
+    });
+    let fitAddon = null;
+    if (window.FitAddon && typeof window.FitAddon.FitAddon === 'function') {
+      fitAddon = new window.FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+    }
+    term.open(wrapEl);
+    try { fitAddon?.fit(); } catch (_) {}
+    return { term, fitAddon };
+  }
+  return { term: new FallbackPtyTerminal(wrapEl), fitAddon: null };
+}
+
+function initUartPanes() {
+  if (uartPanesInitialized) return;
+  const gridEl = document.getElementById('uartGrid');
+  if (!gridEl) return;
+  uartPanesInitialized = true;
+  gridEl.innerHTML = '';
+
+  for (const u of UARTS) {
+    const eol = getUartEol(u.port);
+    const pane = document.createElement('div');
+    pane.id = 'uart-pane-' + u.port;
+    pane.className = 'uart-pane pane-obs';
+    pane.innerHTML = `
+      <div class="uart-head">
+        <span class="mono">${u.port} · ${u.label}</span>
+        <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+          <span id="pill-${u.port}" class="pill p-obs">OBSERVER · FREE</span>
+          <span id="ws-${u.port}" class="pill p-ws" style="display:none;">WS LIVE</span>
+          <select id="eol-${u.port}" class="uart-eol-select" title="Line ending" onchange="setUartEol('${u.port}', this.value)">
+            <option value="crlf" ${eol==='crlf'?'selected':''}>\\r\\n (CRLF)</option>
+            <option value="lf" ${eol==='lf'?'selected':''}>\\n (LF)</option>
+          </select>
+          <button class="win-btn" onclick="clearUart('${u.port}')" title="Clear terminal">Clear</button>
+          <button id="attbtn-${u.port}" class="win-btn" onclick="attachPort('${u.port}')">Attach</button>
+          <button id="killbtn-${u.port}" class="win-btn danger" onclick="forceKillPort('${u.port}', true)" title="Force-kill busy process holding ${u.port} &amp; attach">Kill Busy</button>
+          <button id="focbtn-${u.port}" class="win-btn" onclick="toggleFocusPort('${u.port}')">1x</button>
+        </div>
+      </div>
+      <div id="err-${u.port}" class="uart-err-banner"></div>
+      <div id="termwrap-${u.port}" class="uart-term-wrap" title="Click to focus PTY terminal (TeraTerm mode)"></div>`;
+    gridEl.appendChild(pane);
+
+    const wrapEl = document.getElementById('termwrap-' + u.port);
+    const { term, fitAddon } = createTerminalInstance(wrapEl);
+    const st = {
+      term,
+      fitAddon,
+      attached: false,
+      lastSeq: 0,
+      generation: 0,
+      lastObsCount: 0,
+      eol,
+      txChain: Promise.resolve()
+    };
+    uartTerms[u.port] = st;
+    wrapEl.addEventListener('click', () => st.term.focus());
+
+    term.onData(data => {
+      if (!st.attached) return;
+      const targetEol = st.eol === 'lf' ? '\n' : '\r\n';
+      const normalized = data.replace(/\r\n|\r|\n/g, targetEol);
+      queueUartTx(u.port, { port: u.port, data: normalized, eol: st.eol, raw: true });
+    });
+
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => {
+        try { fitAddon?.fit(); } catch (_) {}
+      }).observe(wrapEl);
+    }
+  }
+}
+
+function toggleFocusPort(port) {
+  focusedPort = focusedPort === port ? null : port;
+  if (lastStatus) renderUarts(lastStatus);
+  for (const u of UARTS) {
+    try { uartTerms[u.port]?.fitAddon?.fit(); } catch (_) {}
+  }
 }
 
 function setFilter(f, btn) {
@@ -1802,41 +3177,90 @@ function setFilter(f, btn) {
 }
 
 function renderUarts(d) {
+  initUartPanes();
   const gridEl = document.getElementById('uartGrid');
   gridEl.className = focusedPort ? 'uart-grid focus-one' : 'uart-grid';
   const attachedMap = d.attached_uarts || {};
+  const streamsMap = d.uart_streams || {};
   const anyAttached = Object.keys(attachedMap).length > 0;
   document.getElementById('yieldAllBtn').style.display = anyAttached ? 'inline-block' : 'none';
 
   const events = d.uart_events || [];
-  const logs = d.tool_logs || [];
 
-  gridEl.innerHTML = UARTS.filter(u => !focusedPort || focusedPort === u.port).map(u => {
+  for (const u of UARTS) {
+    const pane = document.getElementById('uart-pane-' + u.port);
+    const st = uartTerms[u.port];
+    if (!pane || !st) continue;
+
+    const visible = !focusedPort || focusedPort === u.port;
+    pane.style.display = visible ? 'flex' : 'none';
+
     const isAtt = !!attachedMap[u.port];
-    const paneCls = isAtt ? 'uart-pane pane-att' : 'uart-pane pane-obs';
-    const pill = isAtt ? '<span class="pill p-att">ATTACHED · LOCKED</span>' : '<span class="pill p-obs">OBSERVER · FREE</span>';
-    const btn = isAtt
-      ? `<button class="win-btn yield" onclick="yieldPort('${u.port}')">Yield</button>`
-      : `<button class="win-btn" onclick="attachPort('${u.port}')">Attach</button>`;
-    const focusBtn = `<button class="win-btn" onclick="focusedPort = focusedPort==='${u.port}'?null:'${u.port}'; renderUarts(lastStatus);">${focusedPort==='${u.port}'?'2x2':'1x'}</button>`;
+    const focBtn = document.getElementById('focbtn-' + u.port);
+    if (focBtn) focBtn.textContent = focusedPort === u.port ? '2x2' : '1x';
 
-    const lines = isAtt ? attachedMap[u.port] : events.filter(e => e.port === u.port).map(e => `${e.direction==='TX'?'>>':'<<'} ${e.text}`);
-    const markers = logs.filter(l => l.tool === 'reset_target').slice(-2).map(l => `<div class="marker">── ${new Date(l.timestamp_ms).toLocaleTimeString()} · ${l.source} ${l.tool}(${l.params?.mode||''}) ${l.duration_ms}ms ──</div>`).join('');
+    if (st.attached !== isAtt) {
+      st.attached = isAtt;
+      pane.className = isAtt ? 'uart-pane pane-att' : 'uart-pane pane-obs';
+      const pill = document.getElementById('pill-' + u.port);
+      if (pill) {
+        pill.className = isAtt ? 'pill p-att' : 'pill p-obs';
+        pill.textContent = isAtt ? 'ATTACHED · LOCKED' : 'OBSERVER · FREE';
+      }
+      const attBtn = document.getElementById('attbtn-' + u.port);
+      if (attBtn) {
+        attBtn.className = isAtt ? 'win-btn yield' : 'win-btn';
+        attBtn.textContent = isAtt ? 'Yield' : 'Attach';
+        attBtn.onclick = () => isAtt ? yieldPort(u.port) : attachPort(u.port);
+      }
+      if (isAtt) {
+        clearUartBanner(u.port);
+        st.lastSeq = 0;
+        st.generation = -1;
+        st.term.focus();
+      } else {
+        closeUartSocket(u.port);
+      }
+    }
 
-    const body = lines.length
-      ? markers + lines.map(l => `<div>${esc(l)}</div>`).join('')
-      : markers + `<span style="color:#64748B;">(${isAtt ? 'listening...' : 'non-locking · external tools can own ' + u.port})</span>`;
+    if (isAtt) {
+      ensureUartSocket(u.port);
+    } else {
+      closeUartSocket(u.port);
+    }
 
-    const foot = isAtt
-      ? `<input id="tx-${u.port}" placeholder="Send TX to ${u.port}..." onkeydown="if(event.key==='Enter')sendTx('${u.port}')" style="flex:1"><button class="win-btn" onclick="sendTx('${u.port}')">Send</button>`
-      : `<span style="color:#64748B;font-size:10.5px;">Attach to lock &amp; send TX</span>`;
+    const stream = streamsMap[u.port];
+    if (isAtt && stream) {
+      if (stream.generation !== st.generation) {
+        st.term.clear();
+        st.generation = stream.generation;
+        st.lastSeq = 0;
+      }
+      for (const chunk of (stream.chunks || [])) {
+        if (chunk.seq > st.lastSeq) {
+          st.term.write(chunk.text);
+          st.lastSeq = chunk.seq;
+        }
+      }
+      if (stream.seq > st.lastSeq) {
+        st.lastSeq = stream.seq;
+      }
+    } else if (!isAtt) {
+      const portEvents = events.filter(e => e.port === u.port);
+      if (portEvents.length < st.lastObsCount) {
+        st.lastObsCount = 0;
+      }
+      for (let i = st.lastObsCount; i < portEvents.length; i++) {
+        const ev = portEvents[i];
+        st.term.write(`${ev.direction === 'TX' ? '>>' : '<<'} ${ev.text}\r\n`);
+      }
+      st.lastObsCount = portEvents.length;
+    }
 
-    return `<div class="${paneCls}">
-      <div class="uart-head"><span class="mono">${u.port} · ${u.label}</span><div style="display:flex;gap:4px;align-items:center;">${pill}${btn}${focusBtn}</div></div>
-      <div class="uart-log mono">${body}</div>
-      <div class="uart-foot">${foot}</div>
-    </div>`;
-  }).join('');
+    if (visible) {
+      try { st.fitAddon?.fit(); } catch (_) {}
+    }
+  }
 }
 
 function renderTimeline(d) {
@@ -1962,15 +3386,19 @@ window.addEventListener('keydown', e => {
   if (e.altKey && e.key.toLowerCase() === 'w') { e.preventDefault(); callTool('reset_target', { mode: 'warm' }); }
   if (e.altKey && e.key.toLowerCase() === 'c') { e.preventDefault(); confirmCold(); }
   if (e.altKey && e.key.toLowerCase() === 'y') { e.preventDefault(); yieldAll(); }
-  if (e.altKey && ['1','2','3','4'].includes(e.key)) { e.preventDefault(); focusedPort = UARTS[Number(e.key)-1].port; renderUarts(lastStatus); }
+  if (e.altKey && ['1','2','3','4'].includes(e.key)) { e.preventDefault(); focusedPort = UARTS[Number(e.key)-1].port; if (lastStatus) renderUarts(lastStatus); }
   if (e.key === 'Escape') {
     const menu = document.getElementById('panesMenu');
     if (menu && !menu.hasAttribute('hidden')) { closePanesMenu(); return; }
-    if (focusedPort) { focusedPort = null; renderUarts(lastStatus); }
+    if (focusedPort && !document.activeElement?.closest('.uart-term-wrap')) { focusedPort = null; if (lastStatus) renderUarts(lastStatus); }
   }
 });
 
 loadDock();
+{
+  const b = document.getElementById('copyMcpBtn');
+  if (b) b.textContent = `${location.host}/mcp · Copy JSON`;
+}
 pollLoop();
 </script>
 </body>
@@ -1980,8 +3408,11 @@ pollLoop();
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_parsed_boot_line, parse_boot_line, BootLineKind, BootPipelineState, INDEX_HTML,
+        apply_parsed_boot_line, is_port_busy_error, normalize_tx_bytes, parse_boot_line,
+        BootLineKind, BootPipelineState, UartStreamBuffer, Utf8StreamDecoder, INDEX_HTML,
+        MAX_STREAM_BYTES,
     };
+    use hil_mcp::{is_busy_uart_process, matches_port_command_line};
 
     #[test]
     fn studio_html_has_pane_minimize_close_and_restore_controls() {
@@ -2130,5 +3561,205 @@ mod tests {
         apply_parsed_boot_line(&mut bp, &app);
         assert_eq!(bp.stage, "error");
         assert!(!bp.app_load_success);
+    }
+
+    #[test]
+    fn utf8_stream_decoder_handles_split_multibyte_chars() {
+        let mut dec = Utf8StreamDecoder::default();
+        // Split 4-byte '🚀' (F0 9F 9A 80) across two chunks
+        let out1 = dec.push_bytes(&[b'h', b'i', b' ', 0xF0, 0x9F]);
+        assert_eq!(out1, "hi ");
+        let out2 = dec.push_bytes(&[0x9A, 0x80, b'\r', b'\n']);
+        assert_eq!(out2, "🚀\r\n");
+
+        // Split 3-byte '✓' (E2 9C 93) across three chunks with ANSI color
+        let out3 = dec.push_bytes(b"\x1b[32m\xE2");
+        assert_eq!(out3, "\x1b[32m");
+        let out4 = dec.push_bytes(&[0x9C]);
+        assert_eq!(out4, "");
+        let out5 = dec.push_bytes(&[0x93, b'\x1b', b'[', b'0', b'm']);
+        assert_eq!(out5, "✓\x1b[0m");
+
+        // Invalid byte emits replacement char and recovers for following ASCII
+        let out6 = dec.push_bytes(&[0xFF, b'o', b'k']);
+        assert_eq!(out6, "\u{FFFD}ok");
+    }
+
+    #[test]
+    fn normalize_tx_bytes_respects_eol_and_raw() {
+        assert_eq!(normalize_tx_bytes("help", "crlf", false), b"help\r\n");
+        assert_eq!(normalize_tx_bytes("help\n", "crlf", false), b"help\r\n");
+        assert_eq!(normalize_tx_bytes("help\r\n", "crlf", false), b"help\r\n");
+        assert_eq!(normalize_tx_bytes("a\nb", "crlf", false), b"a\r\nb\r\n");
+
+        assert_eq!(normalize_tx_bytes("help", "lf", false), b"help\n");
+        assert_eq!(normalize_tx_bytes("help\r\n", "lf", false), b"help\n");
+        assert_eq!(normalize_tx_bytes("a\r\nb\r", "lf", false), b"a\nb\n");
+
+        // Raw mode sends UTF-8 and control characters verbatim
+        assert_eq!(normalize_tx_bytes("\x03", "crlf", true), b"\x03");
+        assert_eq!(normalize_tx_bytes("ls\r", "lf", true), b"ls\r");
+        assert_eq!(normalize_tx_bytes("🚀", "crlf", true), "🚀".as_bytes());
+    }
+
+    #[test]
+    fn uart_stream_buffer_caps_and_clears() {
+        let mut buf = UartStreamBuffer::default();
+        let big = "x".repeat(4096);
+        for _ in 0..32 {
+            buf.push_text(big.clone());
+        }
+        assert!(buf.total_bytes <= MAX_STREAM_BYTES);
+        assert_eq!(buf.generation, 0);
+        buf.clear();
+        assert_eq!(buf.total_bytes, 0);
+        assert!(buf.chunks.is_empty());
+        assert_eq!(buf.generation, 1);
+    }
+
+    #[test]
+    fn studio_html_has_pty_terminal_and_eol_controls() {
+        assert!(INDEX_HTML.contains("@xterm/xterm@5.5.0"));
+        assert!(INDEX_HTML.contains("FallbackPtyTerminal"));
+        assert!(INDEX_HTML.contains("hil_uart_eol_v1"));
+        assert!(INDEX_HTML.contains("/api/uart/tx"));
+        assert!(INDEX_HTML.contains("/api/uart/clear"));
+        assert!(INDEX_HTML.contains("uart_streams"));
+    }
+
+    #[test]
+    fn matches_port_command_line_checks_case_insensitive_tokens() {
+        assert!(matches_port_command_line("... -p COM9 ...", "COM9"));
+        assert!(matches_port_command_line(
+            "python uart_bootloader.py -p com9 --cfg=foo",
+            "COM9"
+        ));
+        assert!(matches_port_command_line(
+            r"putty.exe -serial \\.\COM9",
+            "COM9"
+        ));
+        assert!(!matches_port_command_line("... -p COM19 ...", "COM9"));
+        assert!(!matches_port_command_line("... -p COM90 ...", "COM9"));
+        assert!(!matches_port_command_line("", "COM9"));
+    }
+
+    #[test]
+    fn is_busy_uart_process_excludes_self_pid_and_matches_port_or_ai_hil() {
+        let self_pid = 4242;
+        assert!(!is_busy_uart_process(
+            self_pid,
+            "ai-hil.exe",
+            "ai-hil.exe serve -p COM9",
+            "COM9",
+            self_pid
+        ));
+        assert!(!is_busy_uart_process(
+            0,
+            "System Idle Process",
+            "",
+            "COM9",
+            self_pid
+        ));
+        assert!(is_busy_uart_process(
+            9001,
+            "ai-hil.exe",
+            "ai-hil.exe mcp",
+            "COM9",
+            self_pid
+        ));
+        assert!(is_busy_uart_process(
+            9002,
+            "python.exe",
+            "python uart_bootloader.py -p com9",
+            "COM9",
+            self_pid
+        ));
+        assert!(!is_busy_uart_process(
+            9003,
+            "python.exe",
+            "python uart_bootloader.py -p COM19",
+            "COM9",
+            self_pid
+        ));
+    }
+
+    #[test]
+    fn is_port_busy_error_detects_access_denied_and_busy() {
+        assert!(is_port_busy_error("Failed to attach COM9: Access is denied."));
+        assert!(is_port_busy_error("Port COM9 is busy"));
+        assert!(!is_port_busy_error("Invalid baud rate"));
+    }
+
+    #[test]
+    fn studio_html_has_force_kill_controls() {
+        assert!(INDEX_HTML.contains("forceKillPort"));
+        assert!(INDEX_HTML.contains("/api/uart/force-kill"));
+        assert!(INDEX_HTML.contains("Kill Busy"));
+        assert!(INDEX_HTML.contains("Kill Busy & Retry"));
+    }
+
+    #[test]
+    fn ws_accept_key_matches_rfc6455_vector() {
+        assert_eq!(
+            super::ws_rfc6455::ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_frame_roundtrip_masked_and_unmasked() {
+        use tokio::io::AsyncWriteExt;
+
+        // Server -> client unmasked frame (small and >125 bytes)
+        let small = b"hello uart";
+        let mut buf = Vec::new();
+        super::ws_rfc6455::write_ws_frame(&mut buf, 0x1, small)
+            .await
+            .unwrap();
+        let mut cursor = std::io::Cursor::new(&buf);
+        let decoded = super::ws_rfc6455::read_ws_frame(&mut cursor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.opcode, 0x1);
+        assert_eq!(decoded.payload, small);
+
+        // 16-bit extended length (>125 bytes)
+        let medium = vec![b'A'; 300];
+        let mut buf_med = Vec::new();
+        super::ws_rfc6455::write_ws_frame(&mut buf_med, 0x1, &medium)
+            .await
+            .unwrap();
+        let mut cursor_med = std::io::Cursor::new(&buf_med);
+        let decoded_med = super::ws_rfc6455::read_ws_frame(&mut cursor_med)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded_med.opcode, 0x1);
+        assert_eq!(decoded_med.payload, medium);
+
+        // Client -> server masked frame
+        let client_payload = br#"{"type":"tx","data":"help","eol":"crlf","raw":false}"#;
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        let mut client_wire = Vec::new();
+        client_wire.write_all(&[0x81, 0x80 | (client_payload.len() as u8)]).await.unwrap();
+        client_wire.write_all(&mask).await.unwrap();
+        for (i, b) in client_payload.iter().enumerate() {
+            client_wire.push(b ^ mask[i % 4]);
+        }
+        let mut cursor_cli = std::io::Cursor::new(&client_wire);
+        let decoded_cli = super::ws_rfc6455::read_ws_frame(&mut cursor_cli)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded_cli.opcode, 0x1);
+        assert_eq!(decoded_cli.payload, client_payload);
+    }
+
+    #[test]
+    fn studio_html_has_websocket_uart_client() {
+        assert!(INDEX_HTML.contains("/ws/uart"));
+        assert!(INDEX_HTML.contains("uartSockets"));
+        assert!(INDEX_HTML.contains("WS LIVE"));
     }
 }

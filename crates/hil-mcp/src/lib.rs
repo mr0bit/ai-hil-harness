@@ -34,6 +34,136 @@ pub struct UartTrafficEntry {
     pub bytes: usize,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BusyProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub command_line: String,
+}
+
+#[derive(Deserialize)]
+struct Win32ProcessRow {
+    #[serde(rename = "ProcessId")]
+    process_id: Option<u32>,
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "CommandLine")]
+    command_line: Option<String>,
+}
+
+/// Returns `true` if `command_line` mentions `port` as a case-insensitive token
+/// (so `COM9` matches `-p COM9` or `\\.\COM9`, but not `COM19`).
+pub fn matches_port_command_line(command_line: &str, port: &str) -> bool {
+    let token = port
+        .trim()
+        .trim_start_matches(r"\\.\")
+        .trim_start_matches("//./");
+    if token.is_empty() {
+        return false;
+    }
+    command_line
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case(token))
+}
+
+/// Returns `true` if a process should be considered a busy UART holder for `port`.
+/// Always excludes `pid == 0` and `self_pid` so `ai-hil` never targets itself.
+pub fn is_busy_uart_process(
+    pid: u32,
+    name: &str,
+    command_line: &str,
+    port: &str,
+    self_pid: u32,
+) -> bool {
+    if pid == 0 || pid == self_pid {
+        return false;
+    }
+    let cmd_lower = command_line.to_ascii_lowercase();
+    if cmd_lower.contains("/api/uart/force-kill")
+        || cmd_lower.contains("force_kill_uart_busy")
+        || cmd_lower.contains("get-ciminstance win32_process")
+    {
+        return false;
+    }
+    if matches_port_command_line(command_line, port) {
+        return true;
+    }
+    name.to_ascii_lowercase().contains("ai-hil")
+}
+
+/// Inspects running Windows processes for any holding `port` or other `ai-hil` instances.
+pub fn find_uart_busy_processes(port: &str) -> Result<Vec<BusyProcessInfo>> {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "@(Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine) | ConvertTo-Json -Compress",
+            ])
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("Failed to query processes: {}", stderr.trim());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<Win32ProcessRow> = serde_json::from_str(trimmed)?;
+        let self_pid = std::process::id();
+        let mut out = Vec::new();
+        for row in rows {
+            let pid = row.process_id.unwrap_or(0);
+            let name = row.name.unwrap_or_default();
+            let command_line = row.command_line.unwrap_or_default();
+            if is_busy_uart_process(pid, &name, &command_line, port, self_pid) {
+                out.push(BusyProcessInfo {
+                    pid,
+                    name,
+                    command_line,
+                });
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Ok(Vec::new())
+    }
+}
+
+/// Force-terminates a process by PID on Windows, refusing `pid == 0` or self-PID.
+pub fn force_kill_pid(pid: u32) -> Result<()> {
+    let self_pid = std::process::id();
+    if pid == 0 || pid == self_pid {
+        anyhow::bail!("Refusing to kill protected PID {}", pid);
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let msg = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            anyhow::bail!("taskkill /F /PID {} failed: {}", pid, msg);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("force_kill_pid is only supported on Windows (pid {})", pid);
+    }
+}
+
 pub struct McpServer {
     pub profile: BoardProfile,
     pub registry: Arc<PluginRegistry>,
@@ -87,7 +217,7 @@ impl McpServer {
             .unwrap_or_default()
     }
 
-    fn record_uart(&self, port: &str, direction: &str, data: &[u8]) {
+    pub fn record_uart(&self, port: &str, direction: &str, data: &[u8]) {
         if data.is_empty() {
             return;
         }
@@ -106,7 +236,7 @@ impl McpServer {
         }
     }
 
-    fn record_tool_log(
+    pub fn record_tool_log(
         &self,
         source: &str,
         tool: &str,
@@ -253,6 +383,17 @@ impl McpServer {
                                 "read_ms": { "type": "integer", "default": 500 }
                             },
                             "required": ["data"]
+                        }
+                    },
+                    {
+                        "name": "force_kill_uart_busy",
+                        "description": "Find and force-kill processes holding a COM/UART port (or other ai-hil.exe instances, never self).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "port": { "type": "string", "description": "Serial port name (defaults to profile uart_banner port or COM9)" },
+                                "pid": { "type": "integer", "description": "Optional specific PID to force-kill" }
+                            }
                         }
                     }
                 ]
@@ -468,6 +609,48 @@ impl McpServer {
                     "written": true,
                     "response_bytes": captured.len(),
                     "response_text": String::from_utf8_lossy(&captured),
+                });
+                let text = serde_json::to_string_pretty(&val)?;
+                Ok((val, text))
+            }
+            "force_kill_uart_busy" => {
+                let port_name = resolve_uart_port(args, &self.profile);
+                let target_pid = args.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+                let port_for_task = port_name.clone();
+                let (killed, errors) = tokio::task::spawn_blocking(move || -> Result<(Vec<BusyProcessInfo>, Vec<String>)> {
+                    let targets = if let Some(pid) = target_pid {
+                        if pid == std::process::id() || pid == 0 {
+                            anyhow::bail!("Refusing to kill protected PID {}", pid);
+                        }
+                        let found = find_uart_busy_processes(&port_for_task).unwrap_or_default();
+                        if let Some(info) = found.into_iter().find(|p| p.pid == pid) {
+                            vec![info]
+                        } else {
+                            vec![BusyProcessInfo {
+                                pid,
+                                name: format!("pid-{}", pid),
+                                command_line: String::new(),
+                            }]
+                        }
+                    } else {
+                        find_uart_busy_processes(&port_for_task)?
+                    };
+                    let mut killed = Vec::new();
+                    let mut errors = Vec::new();
+                    for proc_info in targets {
+                        match force_kill_pid(proc_info.pid) {
+                            Ok(()) => killed.push(proc_info),
+                            Err(e) => errors.push(e.to_string()),
+                        }
+                    }
+                    Ok((killed, errors))
+                })
+                .await??;
+
+                let val = json!({
+                    "port": port_name,
+                    "killed": killed,
+                    "errors": errors,
                 });
                 let text = serde_json::to_string_pretty(&val)?;
                 Ok((val, text))
