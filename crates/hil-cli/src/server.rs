@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use hil_core::{PluginRegistry, ResetOrchestrator};
 use hil_mcp::McpServer;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
 use tokio::sync::Mutex;
 
 const MAX_PANE_LINES: usize = 400;
@@ -21,11 +22,144 @@ struct AttachedUart {
     lines: Arc<StdMutex<VecDeque<String>>>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct BootStepStatus {
+    id: String,
+    label: String,
+    status: String,
+    detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct CoreStates {
+    rbl: String,
+    r5f: String,
+    m4f: String,
+    a53: String,
+}
+
+impl Default for CoreStates {
+    fn default() -> Self {
+        Self {
+            rbl: "idle".to_string(),
+            r5f: "idle".to_string(),
+            m4f: "idle".to_string(),
+            a53: "idle".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct BootPipelineState {
+    active: bool,
+    stage: String,
+    progress_pct: u8,
+    current_file: Option<String>,
+    core_states: CoreStates,
+    last_reset_id: u64,
+    last_reset_mode: Option<String>,
+    error: Option<String>,
+    steps: Vec<BootStepStatus>,
+    #[serde(skip)]
+    com10_baseline: usize,
+    #[serde(skip)]
+    com11_baseline: usize,
+    #[serde(skip)]
+    app_load_success: bool,
+}
+
+impl Default for BootPipelineState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            stage: "idle".to_string(),
+            progress_pct: 0,
+            current_file: None,
+            core_states: CoreStates::default(),
+            last_reset_id: 0,
+            last_reset_mode: None,
+            error: None,
+            steps: default_boot_steps(),
+            com10_baseline: 0,
+            com11_baseline: 0,
+            app_load_success: false,
+        }
+    }
+}
+
+fn default_boot_steps() -> Vec<BootStepStatus> {
+    vec![
+        BootStepStatus {
+            id: "reset".to_string(),
+            label: "Reset (D2)".to_string(),
+            status: "idle".to_string(),
+            detail: None,
+        },
+        BootStepStatus {
+            id: "rbl".to_string(),
+            label: "RBL Ready (COM9)".to_string(),
+            status: "idle".to_string(),
+            detail: None,
+        },
+        BootStepStatus {
+            id: "sbl".to_string(),
+            label: "SBL UART".to_string(),
+            status: "idle".to_string(),
+            detail: None,
+        },
+        BootStepStatus {
+            id: "appimages".to_string(),
+            label: "Appimages".to_string(),
+            status: "idle".to_string(),
+            detail: None,
+        },
+        BootStepStatus {
+            id: "verified".to_string(),
+            label: "Output Verified".to_string(),
+            status: "idle".to_string(),
+            detail: None,
+        },
+    ]
+}
+
 struct AppState {
     mcp: Arc<McpServer>,
     bind_addr: String,
     busy: Mutex<()>,
     attached_uarts: StdMutex<HashMap<String, AttachedUart>>,
+    boot_pipeline: StdMutex<BootPipelineState>,
+}
+
+#[derive(Deserialize)]
+struct BootReq {
+    #[serde(default = "default_boot_port")]
+    port: String,
+    #[serde(default = "default_boot_config")]
+    config: String,
+    #[serde(default = "default_boot_script")]
+    script: String,
+}
+
+impl Default for BootReq {
+    fn default() -> Self {
+        Self {
+            port: default_boot_port(),
+            config: default_boot_config(),
+            script: default_boot_script(),
+        }
+    }
+}
+
+fn default_boot_port() -> String {
+    "COM9".to_string()
+}
+
+fn default_boot_config() -> String {
+    r"D:\p\ti\am62x\scripts\sbl_uart_hello_world_gp.cfg".to_string()
+}
+
+fn default_boot_script() -> String {
+    r"D:\p\ti\am62x\scripts\boot_uart.ps1".to_string()
 }
 
 #[derive(Deserialize)]
@@ -140,6 +274,455 @@ impl AppState {
         }
         out
     }
+
+    fn sync_boot_pipeline_passive(&self) -> BootPipelineState {
+        let tool_logs = self.mcp.tool_logs();
+        let attached = self.attached_snapshot();
+
+        let Ok(mut bp) = self.boot_pipeline.lock() else {
+            return BootPipelineState::default();
+        };
+
+        if let Some(last_rst) = tool_logs
+            .iter()
+            .rev()
+            .find(|l| l.tool == "reset_target" && l.ok)
+        {
+            if last_rst.id > bp.last_reset_id {
+                bp.last_reset_id = last_rst.id;
+                bp.last_reset_mode = last_rst
+                    .params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| Some("warm".to_string()));
+                bp.com10_baseline = attached.get("COM10").map(|v| v.len()).unwrap_or(0);
+                bp.com11_baseline = attached.get("COM11").map(|v| v.len()).unwrap_or(0);
+                if !bp.active {
+                    bp.error = None;
+                    bp.app_load_success = false;
+                    bp.stage = "reset".to_string();
+                    bp.progress_pct = 15;
+                    bp.current_file = None;
+                    bp.core_states = CoreStates {
+                        rbl: "loading".to_string(),
+                        r5f: "idle".to_string(),
+                        m4f: "idle".to_string(),
+                        a53: "idle".to_string(),
+                    };
+                    for (idx, step) in bp.steps.iter_mut().enumerate() {
+                        step.status = match idx {
+                            0 => "done",
+                            1 => "active",
+                            _ => "idle",
+                        }
+                        .to_string();
+                        step.detail = None;
+                    }
+                }
+            }
+        }
+
+        let com10_lines = attached.get("COM10").map(Vec::as_slice).unwrap_or(&[]);
+        let com11_lines = attached.get("COM11").map(Vec::as_slice).unwrap_or(&[]);
+        if com10_lines.len() < bp.com10_baseline {
+            bp.com10_baseline = 0;
+        }
+        if com11_lines.len() < bp.com11_baseline {
+            bp.com11_baseline = 0;
+        }
+        let new_com10 = &com10_lines[bp.com10_baseline..];
+        let new_com11 = &com11_lines[bp.com11_baseline..];
+
+        let has_verified_line = |lines: &[String]| {
+            lines.iter().any(|l| {
+                l.contains("Hello World!") || (l.contains("Sciserver") && l.contains("PASSED"))
+            })
+        };
+
+        if has_verified_line(new_com10) || has_verified_line(new_com11) {
+            bp.core_states.rbl = "running".to_string();
+            bp.core_states.r5f = "running".to_string();
+            bp.core_states.m4f = "running".to_string();
+            bp.stage = "verified".to_string();
+            bp.progress_pct = 100;
+            bp.active = false;
+            bp.error = None;
+            for step in bp.steps.iter_mut() {
+                step.status = "done".to_string();
+            }
+        }
+
+        bp.clone()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BootLineKind {
+    ExecutingCommand,
+    SblTransfer,
+    M4fAppimage,
+    R5fAppimage,
+    GenericAppimage,
+    AppLoadSuccess,
+    Error,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedBootLine {
+    kind: Option<BootLineKind>,
+    file: Option<String>,
+    progress_pct: Option<u8>,
+    error: Option<String>,
+}
+
+fn extract_tqdm_pct(line: &str) -> Option<u8> {
+    let idx = line.find("%|")?;
+    let prefix = &line[..idx];
+    let digits: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let val: u16 = digits.parse().ok()?;
+    Some(val.min(100) as u8)
+}
+
+fn extract_boot_filename(line: &str) -> Option<String> {
+    for raw in line.split_whitespace() {
+        let token = raw.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+        });
+        let token = token.trim_end_matches(':');
+        if token.contains(".tiimage") || token.contains(".appimage") {
+            let short = token.rsplit(['/', '\\']).next().unwrap_or(token);
+            if token.contains("m4fss0-0") {
+                return Some(format!("m4fss0-0/{}", short));
+            }
+            if token.contains("r5fss0-0") {
+                return Some(format!("r5fss0-0/{}", short));
+            }
+            return Some(short.to_string());
+        }
+    }
+    None
+}
+
+fn mark_boot_error(bp: &mut BootPipelineState, msg: impl Into<String>) {
+    if bp.error.is_none() {
+        bp.error = Some(msg.into());
+    }
+    bp.active = false;
+    bp.stage = "error".to_string();
+    for step in bp.steps.iter_mut() {
+        if step.status == "active" {
+            step.status = "error".to_string();
+        }
+    }
+}
+
+fn parse_boot_line(line: &str) -> ParsedBootLine {
+    let trimmed = line.trim();
+    if trimmed.contains("[ERROR]")
+        || trimmed.contains("send error:")
+        || trimmed.contains("XMODEM send failed")
+    {
+        return ParsedBootLine {
+            kind: Some(BootLineKind::Error),
+            file: None,
+            progress_pct: None,
+            error: Some(trimmed.to_string()),
+        };
+    }
+
+    let file = extract_boot_filename(trimmed);
+    let progress_pct = extract_tqdm_pct(trimmed);
+    let kind = if trimmed.contains("Application load SUCCESS") {
+        Some(BootLineKind::AppLoadSuccess)
+    } else if trimmed.contains("m4fss0-0") {
+        Some(BootLineKind::M4fAppimage)
+    } else if trimmed.contains("r5fss0-0") {
+        Some(BootLineKind::R5fAppimage)
+    } else if trimmed.contains("sbl_uart") || trimmed.contains(".tiimage") {
+        Some(BootLineKind::SblTransfer)
+    } else if trimmed.contains(".appimage") {
+        Some(BootLineKind::GenericAppimage)
+    } else if trimmed.contains("Executing command") || trimmed.contains("Running uart_bootloader.py")
+    {
+        Some(BootLineKind::ExecutingCommand)
+    } else {
+        None
+    };
+    ParsedBootLine {
+        kind,
+        file,
+        progress_pct,
+        error: None,
+    }
+}
+
+fn apply_parsed_boot_line(bp: &mut BootPipelineState, parsed: &ParsedBootLine) {
+    if parsed.kind == Some(BootLineKind::Error) {
+        mark_boot_error(bp, parsed.error.as_deref().unwrap_or("Bootloader error"));
+        return;
+    }
+    if bp.error.is_some() || bp.stage == "error" {
+        return;
+    }
+
+    match parsed.kind {
+        Some(BootLineKind::ExecutingCommand) => {
+            if bp.steps[1].status != "done" {
+                bp.steps[1].status = "active".to_string();
+                bp.stage = "rbl_ready".to_string();
+                bp.core_states.rbl = "loading".to_string();
+            }
+        }
+        Some(BootLineKind::SblTransfer) => {
+            bp.steps[1].status = "done".to_string();
+            bp.steps[2].status = "active".to_string();
+            bp.stage = "sbl_uart".to_string();
+            bp.core_states.rbl = "running".to_string();
+        }
+        Some(BootLineKind::M4fAppimage) => {
+            bp.steps[1].status = "done".to_string();
+            bp.steps[2].status = "done".to_string();
+            bp.steps[3].status = "active".to_string();
+            bp.stage = "appimages".to_string();
+            bp.core_states.rbl = "running".to_string();
+            bp.core_states.m4f = "loading".to_string();
+        }
+        Some(BootLineKind::R5fAppimage) => {
+            bp.steps[1].status = "done".to_string();
+            bp.steps[2].status = "done".to_string();
+            bp.steps[3].status = "active".to_string();
+            bp.stage = "appimages".to_string();
+            bp.core_states.rbl = "running".to_string();
+            bp.core_states.r5f = "loading".to_string();
+        }
+        Some(BootLineKind::GenericAppimage) => {
+            bp.steps[1].status = "done".to_string();
+            bp.steps[2].status = "done".to_string();
+            bp.steps[3].status = "active".to_string();
+            bp.stage = "appimages".to_string();
+            bp.core_states.rbl = "running".to_string();
+        }
+        Some(BootLineKind::AppLoadSuccess) => {
+            bp.app_load_success = true;
+            bp.steps[1].status = "done".to_string();
+            bp.steps[2].status = "done".to_string();
+            bp.steps[3].status = "done".to_string();
+            bp.progress_pct = bp.progress_pct.max(95);
+        }
+        Some(BootLineKind::Error) | None => {}
+    }
+    if let Some(ref f) = parsed.file {
+        bp.current_file = Some(f.clone());
+    }
+    if let Some(pct) = parsed.progress_pct {
+        bp.progress_pct = pct;
+    }
+}
+
+async fn read_boot_stream<R: AsyncRead + Unpin>(mut reader: R, state: Arc<AppState>) {
+    let mut buf = [0u8; 512];
+    let mut pending = String::new();
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                for ch in text.chars() {
+                    if ch == '\r' || ch == '\n' {
+                        let line = pending.trim();
+                        if !line.is_empty() {
+                            let parsed = parse_boot_line(line);
+                            if let Ok(mut bp) = state.boot_pipeline.lock() {
+                                apply_parsed_boot_line(&mut bp, &parsed);
+                            }
+                        }
+                        pending.clear();
+                    } else {
+                        pending.push(ch);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let rem = pending.trim();
+    if !rem.is_empty() {
+        let parsed = parse_boot_line(rem);
+        if let Ok(mut bp) = state.boot_pipeline.lock() {
+            apply_parsed_boot_line(&mut bp, &parsed);
+        }
+    }
+}
+
+async fn run_boot_pipeline(state: Arc<AppState>, req: BootReq) {
+    state.yield_uart(&req.port);
+    let _ = state.attach_uart("COM10", 115_200);
+    let _ = state.attach_uart("COM11", 115_200);
+
+    {
+        let attached = state.attached_snapshot();
+        if let Ok(mut bp) = state.boot_pipeline.lock() {
+            bp.com10_baseline = attached.get("COM10").map(|v| v.len()).unwrap_or(0);
+            bp.com11_baseline = attached.get("COM11").map(|v| v.len()).unwrap_or(0);
+        }
+    }
+
+    let reset_res = {
+        let _lock = state.busy.lock().await;
+        state
+            .mcp
+            .invoke_tool_logged("gui", "reset_target", &serde_json::json!({ "mode": "warm" }))
+            .await
+    };
+
+    if let Err(e) = reset_res {
+        if let Ok(mut bp) = state.boot_pipeline.lock() {
+            bp.active = false;
+            bp.stage = "error".to_string();
+            bp.error = Some(format!("reset_target failed: {}", e));
+            bp.steps[0].status = "error".to_string();
+        }
+        return;
+    }
+
+    {
+        let tool_logs = state.mcp.tool_logs();
+        if let Ok(mut bp) = state.boot_pipeline.lock() {
+            if let Some(last_rst) = tool_logs
+                .iter()
+                .rev()
+                .find(|l| l.tool == "reset_target" && l.ok)
+            {
+                bp.last_reset_id = last_rst.id;
+                bp.last_reset_mode = Some("warm".to_string());
+            }
+            bp.steps[0].status = "done".to_string();
+            bp.steps[1].status = "active".to_string();
+            bp.stage = "rbl_ready".to_string();
+            bp.progress_pct = 10;
+            bp.core_states.rbl = "loading".to_string();
+        }
+    }
+
+    let mut child = match Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &req.script,
+            "-Port",
+            &req.port,
+            "-Config",
+            &req.config,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(mut bp) = state.boot_pipeline.lock() {
+                bp.active = false;
+                bp.stage = "error".to_string();
+                bp.error = Some(format!("Failed to launch boot_uart.ps1: {}", e));
+                bp.steps[1].status = "error".to_string();
+            }
+            return;
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let st_out = state.clone();
+    let st_err = state.clone();
+
+    let out_task = tokio::spawn(async move {
+        if let Some(r) = stdout {
+            read_boot_stream(r, st_out).await;
+        }
+    });
+    let err_task = tokio::spawn(async move {
+        if let Some(r) = stderr {
+            read_boot_stream(r, st_err).await;
+        }
+    });
+
+    let wait_res = child.wait().await;
+    let _ = tokio::join!(out_task, err_task);
+
+    match wait_res {
+        Ok(status) if status.success() => {
+            let ready_to_verify = if let Ok(mut bp) = state.boot_pipeline.lock() {
+                if bp.error.is_some() || bp.stage == "error" {
+                    mark_boot_error(&mut bp, "Bootloader reported an error");
+                    false
+                } else if !bp.app_load_success {
+                    mark_boot_error(
+                        &mut bp,
+                        "Application load SUCCESS was not observed in uart_bootloader output",
+                    );
+                    false
+                } else {
+                    bp.steps[1].status = "done".to_string();
+                    bp.steps[2].status = "done".to_string();
+                    bp.steps[3].status = "done".to_string();
+                    if bp.steps[4].status != "done" {
+                        bp.steps[4].status = "active".to_string();
+                        bp.stage = "verifying".to_string();
+                        bp.progress_pct = 95;
+                    }
+                    true
+                }
+            } else {
+                false
+            };
+            if !ready_to_verify {
+                return;
+            }
+            for _ in 0..25 {
+                let snap = state.sync_boot_pipeline_passive();
+                if snap.stage == "verified" {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if let Ok(mut bp) = state.boot_pipeline.lock() {
+                if bp.stage != "verified" {
+                    bp.active = false;
+                    bp.stage = "complete".to_string();
+                    bp.progress_pct = 100;
+                    if bp.core_states.r5f == "loading" {
+                        bp.core_states.r5f = "running".to_string();
+                    }
+                    if bp.core_states.m4f == "loading" {
+                        bp.core_states.m4f = "running".to_string();
+                    }
+                }
+            }
+        }
+        Ok(status) => {
+            if let Ok(mut bp) = state.boot_pipeline.lock() {
+                mark_boot_error(&mut bp, format!("boot_uart.ps1 exited with {}", status));
+            }
+        }
+        Err(e) => {
+            if let Ok(mut bp) = state.boot_pipeline.lock() {
+                mark_boot_error(&mut bp, format!("Failed waiting on boot_uart.ps1: {}", e));
+            }
+        }
+    }
 }
 
 fn push_pane_line(lines: &Arc<StdMutex<VecDeque<String>>>, line: String) {
@@ -164,6 +747,7 @@ pub async fn run_server(
         bind_addr: bind_addr.clone(),
         busy: Mutex::new(()),
         attached_uarts: StdMutex::new(HashMap::new()),
+        boot_pipeline: StdMutex::new(BootPipelineState::default()),
     });
 
     let listener = TcpListener::bind(&bind_addr).await?;
@@ -247,6 +831,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 .handle_request("tools/list", &Value::Null, "gui")
                 .await
                 .unwrap_or_default();
+            let boot_pipeline = state.sync_boot_pipeline_passive();
             let json = serde_json::json!({
                 "board": state.mcp.profile,
                 "mcp_endpoint": format!("http://{}/mcp", state.bind_addr),
@@ -255,8 +840,61 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 "tool_logs": state.mcp.tool_logs(),
                 "uart_events": state.mcp.uart_events(),
                 "attached_uarts": state.attached_snapshot(),
+                "boot_pipeline": boot_pipeline,
             });
             ("200 OK", "application/json", json.to_string())
+        }
+        ("POST", "/api/boot") => {
+            let req: BootReq = if body.trim().is_empty() {
+                BootReq::default()
+            } else {
+                serde_json::from_str(&body).unwrap_or_default()
+            };
+            let already_active = {
+                let Ok(mut bp) = state.boot_pipeline.lock() else {
+                    return write_http(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        r#"{"ok":false,"error":"boot_pipeline lock poisoned"}"#,
+                    )
+                    .await;
+                };
+                if bp.active {
+                    true
+                } else {
+                    *bp = BootPipelineState {
+                        active: true,
+                        stage: "reset".to_string(),
+                        progress_pct: 5,
+                        current_file: None,
+                        core_states: CoreStates::default(),
+                        last_reset_id: bp.last_reset_id,
+                        last_reset_mode: bp.last_reset_mode.clone(),
+                        error: None,
+                        steps: default_boot_steps(),
+                        com10_baseline: bp.com10_baseline,
+                        com11_baseline: bp.com11_baseline,
+                        app_load_success: false,
+                    };
+                    bp.steps[0].status = "active".to_string();
+                    false
+                }
+            };
+            if already_active {
+                (
+                    "409 Conflict",
+                    "application/json",
+                    r#"{"ok":false,"error":"Boot pipeline already running"}"#.to_string(),
+                )
+            } else {
+                tokio::spawn(run_boot_pipeline(state.clone(), req));
+                (
+                    "202 Accepted",
+                    "application/json",
+                    r#"{"ok":true,"started":true}"#.to_string(),
+                )
+            }
         }
         ("POST", "/api/uart/attach") => {
             let req: PortReq = serde_json::from_str(&body).unwrap_or(PortReq {
@@ -493,6 +1131,38 @@ const INDEX_HTML: &str = r##"<!doctype html>
     padding: 8px; border-bottom: 1px solid rgba(255,255,255,0.07);
   }
   .wire-glow { filter: drop-shadow(0 0 6px #F59E0B); stroke: #FCD34D !important; }
+  .boot-bar {
+    display: flex; flex-direction: column; gap: 5px;
+    background: #0E131D; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
+    padding: 6px 8px; margin-bottom: 6px;
+  }
+  .boot-bar-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button.boot-btn {
+    background: #065F46; border-color: #10B981; color: #ECFDF5; font-weight: 700;
+  }
+  button.boot-btn:hover { background: #047857; }
+  button.boot-btn:disabled { opacity: 0.65; cursor: wait; }
+  .boot-steps { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; flex: 1; }
+  .boot-step {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600;
+    border: 1px solid #334155; background: #1E293B; color: #94A3B8;
+  }
+  .bs-active { border-color: #38BDF8; background: #0C4A6E; color: #BAE6FD; }
+  .bs-done { border-color: #10B981; background: #064E3B; color: #6EE7B7; }
+  .bs-error { border-color: #EF4444; background: #7F1D1D; color: #FCA5A5; }
+  .boot-file { color: #CBD5E1; font-size: 10.5px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .boot-pct { color: #7DD3FC; font-size: 10.5px; font-weight: 700; min-width: 34px; text-align: right; }
+  .boot-prog-wrap { height: 4px; background: #1E293B; border-radius: 999px; overflow: hidden; }
+  .boot-prog-fill { height: 100%; background: linear-gradient(90deg, #0284C7, #10B981); transition: width 0.2s ease; }
+  .soc-idle { fill: #0F172A; stroke: #475569; }
+  .soc-loading { fill: #0C4A6E; stroke: #38BDF8; filter: drop-shadow(0 0 4px #38BDF8); }
+  .soc-running { fill: #064E3B; stroke: #10B981; filter: drop-shadow(0 0 4px #10B981); }
+  @keyframes uartFlow { to { stroke-dashoffset: -24; } }
+  .uart-trace-active {
+    stroke: #38BDF8 !important; stroke-dasharray: 6 6;
+    animation: uartFlow 0.55s linear infinite; filter: drop-shadow(0 0 5px #38BDF8);
+  }
 
   /* 2x2 UART Grid */
   .uart-grid {
@@ -607,6 +1277,15 @@ const INDEX_HTML: &str = r##"<!doctype html>
   </div>
   <div class="win-body" style="padding:0;display:flex;flex-direction:column;">
     <div id="twinSection" class="esd-mat">
+      <div id="bootPipelineBar" class="boot-bar">
+        <div class="boot-bar-top">
+          <button id="bootBtn" type="button" class="boot-btn" onclick="startBootPipeline()">Boot Hello World (UART)</button>
+          <div id="bootSteps" class="boot-steps"></div>
+          <span id="bootFileLabel" class="mono boot-file">Idle</span>
+          <span id="bootPctLabel" class="mono boot-pct">0%</span>
+        </div>
+        <div class="boot-prog-wrap"><div id="bootProgFill" class="boot-prog-fill" style="width:0%"></div></div>
+      </div>
       <svg viewBox="0 0 920 230" xmlns="http://www.w3.org/2000/svg" style="max-height:200px;width:100%;">
         <rect x="18" y="82" width="52" height="36" rx="4" fill="#1F2937" stroke="#4B5563" stroke-width="1.5"/>
         <rect x="70" y="89" width="16" height="22" fill="#94A3B8"/>
@@ -640,6 +1319,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
         <rect x="495" y="14" width="340" height="198" rx="10" fill="#0F5132" stroke="#34D399" stroke-width="1.5"/>
         <text x="514" y="38" fill="#ECFDF5" font-size="13" font-weight="700">SK-AM62 (PROC114E3)</text>
         <text x="514" y="54" fill="#A7F3D0" font-size="9.5" font-family="monospace">AM62x GP · Click D2/D3/XDS110 to act</text>
+        <rect x="655" y="21" width="114" height="17" rx="3" fill="#064E3B" stroke="#34D399" stroke-width="1"/>
+        <text x="661" y="33" fill="#6EE7B7" font-size="8.2" font-family="monospace" font-weight="700">SW1/SW2: UART BOOT</text>
 
         <rect x="510" y="82" width="54" height="106" rx="4" fill="#0F172A" stroke="#334155"/>
         <text x="514" y="74" fill="#A7F3D0" font-size="9" font-family="monospace" font-weight="700">J9 MCU HDR</text>
@@ -647,22 +1328,42 @@ const INDEX_HTML: &str = r##"<!doctype html>
         <circle cx="522" cy="136" r="4.5" fill="#1E293B" stroke="#EF4444" stroke-width="1.5"/><text x="532" y="139" fill="#FCA5A5" font-size="8.5" font-family="monospace">P28</text>
         <circle cx="522" cy="170" r="4.5" fill="#1E293B" stroke="#64748B" stroke-width="1.5"/><text x="532" y="173" fill="#CBD5E1" font-size="8.5" font-family="monospace">P27</text>
 
-        <rect x="615" y="78" width="96" height="96" rx="6" fill="#111827" stroke="#475569" stroke-width="1.5"/>
-        <text x="640" y="124" fill="#F8FAFC" font-size="11" font-family="monospace" font-weight="700">AM62x</text>
-        <text x="644" y="140" fill="#94A3B8" font-size="9" font-family="monospace">GP SoC</text>
+        <rect x="588" y="74" width="146" height="114" rx="6" fill="#111827" stroke="#475569" stroke-width="1.5"/>
+        <text x="596" y="87" fill="#F8FAFC" font-size="9" font-family="monospace" font-weight="700">AM62x GP SoC</text>
+        <g>
+          <rect id="soc-rbl" class="soc-idle" x="596" y="94" width="61" height="38" rx="4" stroke-width="1.3"/>
+          <text x="606" y="116" fill="#E2E8F0" font-size="9" font-family="monospace" font-weight="700">RBL</text>
+        </g>
+        <g>
+          <rect id="soc-r5f" class="soc-idle" x="665" y="94" width="61" height="38" rx="4" stroke-width="1.3"/>
+          <text x="671" y="116" fill="#E2E8F0" font-size="8.5" font-family="monospace" font-weight="700">R5F (DM)</text>
+        </g>
+        <g>
+          <rect id="soc-m4f" class="soc-idle" x="596" y="140" width="61" height="38" rx="4" stroke-width="1.3"/>
+          <text x="606" y="162" fill="#E2E8F0" font-size="9" font-family="monospace" font-weight="700">M4F</text>
+        </g>
+        <g>
+          <rect id="soc-a53" class="soc-idle" x="665" y="140" width="61" height="38" rx="4" stroke-width="1.3"/>
+          <text x="683" y="162" fill="#E2E8F0" font-size="9" font-family="monospace" font-weight="700">A53</text>
+        </g>
 
-        <circle cx="745" cy="40" r="4" fill="#10B981"/><text x="754" y="43" fill="#ECFDF5" font-size="8.5" font-family="monospace">PWR</text>
-        <circle id="rstStatLed" cx="745" cy="58" r="4" fill="#10B981"/><text x="754" y="61" fill="#ECFDF5" font-size="8.5" font-family="monospace">RESETSTATz</text>
+        <path id="uartDataTrace" d="M 734 96 L 815 96" fill="none" stroke="#334155" stroke-width="2.5" stroke-linecap="round"/>
+
+        <circle cx="745" cy="46" r="4" fill="#10B981"/><text x="754" y="49" fill="#ECFDF5" font-size="8.5" font-family="monospace">PWR</text>
+        <circle id="rstStatLed" cx="745" cy="62" r="4" fill="#10B981"/><text x="754" y="65" fill="#ECFDF5" font-size="8.5" font-family="monospace">RESETSTATz</text>
 
         <g style="cursor:pointer" onclick="setStageMode('uart')">
-          <rect x="815" y="74" width="84" height="36" rx="4" fill="#1E293B" stroke="#38BDF8" stroke-width="1.2"/>
-          <text x="823" y="90" fill="#7DD3FC" font-size="8.5" font-family="monospace" font-weight="700">FT4232H</text>
-          <text x="823" y="103" fill="#CBD5E1" font-size="8" font-family="monospace">COM9..12</text>
+          <rect x="815" y="66" width="94" height="60" rx="4" fill="#1E293B" stroke="#38BDF8" stroke-width="1.2"/>
+          <text x="822" y="80" fill="#7DD3FC" font-size="8.5" font-family="monospace" font-weight="700">FT4232H</text>
+          <circle id="ft-COM9" cx="825" cy="94" r="3" fill="#475569"/><text x="831" y="97" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM9</text>
+          <circle id="ft-COM10" cx="866" cy="94" r="3" fill="#475569"/><text x="872" y="97" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM10</text>
+          <circle id="ft-COM11" cx="825" cy="112" r="3" fill="#475569"/><text x="831" y="115" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM11</text>
+          <circle id="ft-COM12" cx="866" cy="112" r="3" fill="#475569"/><text x="872" y="115" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM12</text>
         </g>
         <g style="cursor:pointer" onclick="callTool('xds110_reset',{action:'toggle',delay_ms:100})">
-          <rect x="815" y="134" width="84" height="36" rx="4" fill="#1E293B" stroke="#64748B" stroke-width="1.2"/>
-          <text x="823" y="150" fill="#E2E8F0" font-size="8.5" font-family="monospace" font-weight="700">XDS110</text>
-          <text x="823" y="163" fill="#94A3B8" font-size="8" font-family="monospace">S62A0198</text>
+          <rect x="815" y="138" width="94" height="36" rx="4" fill="#1E293B" stroke="#64748B" stroke-width="1.2"/>
+          <text x="823" y="154" fill="#E2E8F0" font-size="8.5" font-family="monospace" font-weight="700">XDS110</text>
+          <text x="823" y="167" fill="#94A3B8" font-size="8" font-family="monospace">S62A0198</text>
         </g>
       </svg>
     </div>
@@ -705,6 +1406,8 @@ let tlFilter = 'all';
 let selectedLogId = null;
 let coldArmed = false;
 let lastStatus = null;
+let lastAnimatedResetId = null;
+let pollTimer = null;
 
 const PANE_META = [
   { id: 'win-rails', title: 'Hardware Rails & Ports' },
@@ -1155,14 +1858,104 @@ function renderTimeline(d) {
 
 function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
+async function startBootPipeline() {
+  const btn = document.getElementById('bootBtn');
+  if (btn) btn.disabled = true;
+  await fetch('/api/boot', { method: 'POST', body: '{}' });
+  await refresh();
+}
+
+function pulseResetTwin(mode) {
+  const isCold = mode === 'cold';
+  const w = document.getElementById(isCold ? 'wireD3' : 'wireD2');
+  const dot = document.getElementById(isCold ? 'dotD3' : 'dotD2');
+  const led = document.getElementById('rstStatLed');
+  w?.classList.add('wire-glow');
+  dot?.classList.add('glow-amber');
+  if (led) led.setAttribute('fill', isCold ? '#EF4444' : '#F59E0B');
+  setTimeout(() => {
+    w?.classList.remove('wire-glow');
+    dot?.classList.remove('glow-amber');
+    if (led) led.setAttribute('fill', '#10B981');
+  }, 600);
+}
+
+function renderBootPipeline(d) {
+  const bp = d.boot_pipeline;
+  if (!bp) return;
+
+  if (lastAnimatedResetId === null) {
+    lastAnimatedResetId = bp.last_reset_id || 0;
+  } else if ((bp.last_reset_id || 0) > lastAnimatedResetId) {
+    lastAnimatedResetId = bp.last_reset_id;
+    pulseResetTwin(bp.last_reset_mode || 'warm');
+  }
+
+  const btn = document.getElementById('bootBtn');
+  if (btn) {
+    btn.disabled = !!bp.active;
+    btn.textContent = bp.active ? 'Booting UART...' : 'Boot Hello World (UART)';
+  }
+
+  const stepsEl = document.getElementById('bootSteps');
+  if (stepsEl && Array.isArray(bp.steps)) {
+    stepsEl.innerHTML = bp.steps.map(s => {
+      const cls = s.status === 'done' ? 'bs-done' : s.status === 'active' ? 'bs-active' : s.status === 'error' ? 'bs-error' : '';
+      return `<span class="boot-step ${cls}">${esc(s.label)}</span>`;
+    }).join('');
+  }
+
+  const fileEl = document.getElementById('bootFileLabel');
+  if (fileEl) {
+    fileEl.textContent = bp.error ? `Error: ${bp.error}` : (bp.current_file || bp.stage || 'idle');
+    fileEl.style.color = bp.error ? '#FCA5A5' : '#CBD5E1';
+  }
+  const pctEl = document.getElementById('bootPctLabel');
+  if (pctEl) pctEl.textContent = `${bp.progress_pct || 0}%`;
+  const fillEl = document.getElementById('bootProgFill');
+  if (fillEl) fillEl.style.width = `${bp.progress_pct || 0}%`;
+
+  const cores = bp.core_states || {};
+  for (const [k, id] of [['rbl','soc-rbl'],['r5f','soc-r5f'],['m4f','soc-m4f'],['a53','soc-a53']]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const st = cores[k] || 'idle';
+    el.setAttribute('class', st === 'running' ? 'soc-running' : st === 'loading' ? 'soc-loading' : 'soc-idle');
+  }
+
+  const trace = document.getElementById('uartDataTrace');
+  if (trace) {
+    const transferring = bp.active && ['rbl_ready', 'sbl_uart', 'appimages'].includes(bp.stage);
+    trace.classList.toggle('uart-trace-active', transferring);
+  }
+
+  const attached = d.attached_uarts || {};
+  for (const p of ['COM9', 'COM10', 'COM11', 'COM12']) {
+    const dot = document.getElementById('ft-' + p);
+    if (!dot) continue;
+    const activeTransfer = p === 'COM9' && bp.active && ['rbl_ready', 'sbl_uart', 'appimages'].includes(bp.stage);
+    dot.setAttribute('fill', activeTransfer ? '#38BDF8' : attached[p] ? '#10B981' : '#475569');
+  }
+}
+
 async function refresh() {
   const r = await fetch('/api/status');
   const d = await r.json();
   lastStatus = d;
   document.getElementById('boardName').textContent = `${d.board.display_name} (${d.board.soc})`;
   document.getElementById('portsList').textContent = d.ports.length ? d.ports.join('\n') : 'No COM ports';
+  renderBootPipeline(d);
   renderUarts(d);
   renderTimeline(d);
+}
+
+async function pollLoop() {
+  try {
+    await refresh();
+  } finally {
+    const delay = lastStatus?.boot_pipeline?.active ? 350 : 2500;
+    pollTimer = setTimeout(pollLoop, delay);
+  }
 }
 
 window.addEventListener('keydown', e => {
@@ -1178,8 +1971,7 @@ window.addEventListener('keydown', e => {
 });
 
 loadDock();
-refresh();
-setInterval(refresh, 800);
+pollLoop();
 </script>
 </body>
 </html>
@@ -1187,7 +1979,9 @@ setInterval(refresh, 800);
 
 #[cfg(test)]
 mod tests {
-    use super::INDEX_HTML;
+    use super::{
+        apply_parsed_boot_line, parse_boot_line, BootLineKind, BootPipelineState, INDEX_HTML,
+    };
 
     #[test]
     fn studio_html_has_pane_minimize_close_and_restore_controls() {
@@ -1207,5 +2001,134 @@ mod tests {
         assert!(INDEX_HTML.contains("restoreAllPanes()"));
         assert!(INDEX_HTML.contains("resetDockLayout()"));
         assert!(INDEX_HTML.contains("hil_dock_v1"));
+    }
+
+    #[test]
+    fn studio_html_has_boot_pipeline_and_twin_elements() {
+        for id in [
+            "bootPipelineBar",
+            "bootBtn",
+            "bootSteps",
+            "bootFileLabel",
+            "bootPctLabel",
+            "bootProgFill",
+            "soc-rbl",
+            "soc-r5f",
+            "soc-m4f",
+            "soc-a53",
+            "uartDataTrace",
+            "ft-COM9",
+            "ft-COM10",
+            "ft-COM11",
+            "ft-COM12",
+            "rstStatLed",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "missing twin/pipeline element id={id}"
+            );
+        }
+        assert!(INDEX_HTML.contains("SW1/SW2: UART BOOT"));
+        assert!(INDEX_HTML.contains("Boot Hello World (UART)"));
+        assert!(INDEX_HTML.contains("/api/boot"));
+    }
+
+    #[test]
+    fn parse_boot_line_handles_sbl_appimages_and_tqdm() {
+        let p1 = parse_boot_line("Executing command: python uart_bootloader.py -p COM9");
+        assert_eq!(p1.kind, Some(BootLineKind::ExecutingCommand));
+        assert_eq!(p1.progress_pct, None);
+
+        let p2 = parse_boot_line(
+            "Sending sbl_prebuilt/am62x-sk/sbl_uart.release.tiimage:  42%|████      | 120/285",
+        );
+        assert_eq!(p2.kind, Some(BootLineKind::SblTransfer));
+        assert_eq!(p2.file.as_deref(), Some("sbl_uart.release.tiimage"));
+        assert_eq!(p2.progress_pct, Some(42));
+
+        let p3 = parse_boot_line(
+            "Sending ../../examples/hello_world/am62x-sk/m4fss0-0_freertos/ti-arm-clang/hello_world.release.appimage: 100%|██████████| 500/500",
+        );
+        assert_eq!(p3.kind, Some(BootLineKind::M4fAppimage));
+        assert_eq!(
+            p3.file.as_deref(),
+            Some("m4fss0-0/hello_world.release.appimage")
+        );
+        assert_eq!(p3.progress_pct, Some(100));
+
+        let p4 = parse_boot_line(
+            "Sending ../../examples/hello_world/am62x-sk/r5fss0-0_freertos/ti-arm-clang/hello_world.release.appimage:  75%|███████▌  |",
+        );
+        assert_eq!(p4.kind, Some(BootLineKind::R5fAppimage));
+        assert_eq!(
+            p4.file.as_deref(),
+            Some("r5fss0-0/hello_world.release.appimage")
+        );
+        assert_eq!(p4.progress_pct, Some(75));
+
+        let mut bp = BootPipelineState::default();
+        apply_parsed_boot_line(&mut bp, &p2);
+        assert_eq!(bp.stage, "sbl_uart");
+        assert_eq!(bp.progress_pct, 42);
+        assert_eq!(bp.core_states.rbl, "running");
+        assert_eq!(bp.steps[1].status, "done");
+        assert_eq!(bp.steps[2].status, "active");
+
+        apply_parsed_boot_line(&mut bp, &p3);
+        assert_eq!(bp.stage, "appimages");
+        assert_eq!(bp.core_states.m4f, "loading");
+        assert_eq!(bp.steps[2].status, "done");
+        assert_eq!(bp.steps[3].status, "active");
+
+        apply_parsed_boot_line(&mut bp, &p4);
+        assert_eq!(bp.core_states.r5f, "loading");
+        assert_eq!(bp.progress_pct, 75);
+    }
+
+    #[test]
+    fn parse_boot_line_marks_error_on_xmodem_failure() {
+        let e1 = parse_boot_line("send error: error_count reached 10, aborting.");
+        assert_eq!(e1.kind, Some(BootLineKind::Error));
+        assert_eq!(
+            e1.error.as_deref(),
+            Some("send error: error_count reached 10, aborting.")
+        );
+
+        let e2 = parse_boot_line("[ERROR] XMODEM send failed");
+        assert_eq!(e2.kind, Some(BootLineKind::Error));
+        assert_eq!(e2.error.as_deref(), Some("[ERROR] XMODEM send failed"));
+
+        let mut bp = BootPipelineState {
+            active: true,
+            ..Default::default()
+        };
+        let sbl = parse_boot_line("Sending sbl_uart.release.tiimage: 10%|█         | 10/100");
+        apply_parsed_boot_line(&mut bp, &sbl);
+        assert_eq!(bp.steps[2].status, "active");
+
+        apply_parsed_boot_line(&mut bp, &e1);
+        assert_eq!(bp.stage, "error");
+        assert!(!bp.active);
+        assert_eq!(
+            bp.error.as_deref(),
+            Some("send error: error_count reached 10, aborting.")
+        );
+        assert_eq!(bp.steps[2].status, "error");
+
+        // Subsequent error line preserves the first error message.
+        apply_parsed_boot_line(&mut bp, &e2);
+        assert_eq!(bp.stage, "error");
+        assert!(!bp.active);
+        assert_eq!(
+            bp.error.as_deref(),
+            Some("send error: error_count reached 10, aborting.")
+        );
+
+        // Subsequent non-error line does not clear error state.
+        let app = parse_boot_line("Application load SUCCESS");
+        assert_eq!(app.kind, Some(BootLineKind::AppLoadSuccess));
+        apply_parsed_boot_line(&mut bp, &app);
+        assert_eq!(bp.stage, "error");
+        assert!(!bp.app_load_success);
     }
 }
