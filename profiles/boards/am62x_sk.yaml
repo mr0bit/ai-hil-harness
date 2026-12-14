@@ -43,3 +43,41 @@ reset_chain:
       open_drain: true
       keep_open: true
       pulse_ms: 150
+
+logic:
+  backend: "auto"
+  grpc_url: "http://127.0.0.1:10430"
+  mcp_url: "http://127.0.0.1:10530"
+  sample_rate_hz: 12000000
+  duration_s: 2.0
+  channels:
+    - channel: 0
+      label: "MCU_I2C0_SCL"
+      enabled: true
+      role: "i2c_scl"
+    - channel: 1
+      label: "MCU_I2C0_SDA"
+      enabled: true
+      role: "i2c_sda"
+    - channel: 2
+      label: "GPIO_LED"
+      enabled: true
+    - channel: 3
+      label: "RESETz"
+      enabled: true
+    - channel: 4
+      label: "CH4"
+      enabled: false
+    - channel: 5
+      label: "CH5"
+      enabled: false
+    - channel: 6
+      label: "CH6"
+      enabled: false
+    - channel: 7
+      label: "CH7"
+      enabled: false
+  i2c:
+    scl_channel: 0
+    sda_channel: 1
+    address_display: "7-bit"

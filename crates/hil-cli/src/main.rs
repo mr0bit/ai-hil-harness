@@ -54,11 +54,15 @@ enum Commands {
         profile: PathBuf,
         #[arg(long, default_value = "127.0.0.1:7420")]
         bind: String,
+        #[arg(long)]
+        logic_url: Option<String>,
     },
     /// Run MCP JSON-RPC server over stdio.
     Mcp {
         #[arg(long, default_value = "profiles/boards/am62x_sk.yaml")]
         profile: PathBuf,
+        #[arg(long)]
+        logic_url: Option<String>,
     },
 }
 
@@ -102,12 +106,16 @@ async fn main() -> Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Commands::Serve { profile, bind } => {
-            server::run_server(profile, bind, registry).await?;
+        Commands::Serve {
+            profile,
+            bind,
+            logic_url,
+        } => {
+            server::run_server_with_logic_url(profile, bind, registry, logic_url).await?;
         }
-        Commands::Mcp { profile } => {
+        Commands::Mcp { profile, logic_url } => {
             let board = ResetOrchestrator::load_board_profile(&profile)?;
-            hil_mcp::run_stdio(board, registry).await?;
+            hil_mcp::run_stdio_with_logic_url(board, registry, logic_url).await?;
         }
     }
 

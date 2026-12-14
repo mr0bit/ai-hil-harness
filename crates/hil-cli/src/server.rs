@@ -279,12 +279,38 @@ fn default_boot_steps() -> Vec<BootStepStatus> {
     ]
 }
 
+const DEFAULT_AUTO_BURST_DURATION_S: f64 = 0.25;
+const DEFAULT_AUTO_BURST_INTERVAL_MS: u64 = 25;
+
+#[derive(Clone, Debug, Serialize)]
+struct AutoBurstState {
+    enabled: bool,
+    interval_ms: u64,
+    duration_s: f64,
+    generation: u64,
+    last_error: Option<String>,
+}
+
+impl Default for AutoBurstState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: DEFAULT_AUTO_BURST_INTERVAL_MS,
+            duration_s: DEFAULT_AUTO_BURST_DURATION_S,
+            generation: 0,
+            last_error: None,
+        }
+    }
+}
+
 struct AppState {
     mcp: Arc<McpServer>,
     bind_addr: String,
     busy: Mutex<()>,
+    logic_busy: Mutex<()>,
     attached_uarts: StdMutex<HashMap<String, AttachedUart>>,
     boot_pipeline: StdMutex<BootPipelineState>,
+    auto_burst: StdMutex<AutoBurstState>,
 }
 
 #[derive(Deserialize)]
@@ -1000,15 +1026,26 @@ pub async fn run_server(
     bind_addr: String,
     registry: Arc<PluginRegistry>,
 ) -> Result<()> {
+    run_server_with_logic_url(profile_path, bind_addr, registry, None).await
+}
+
+pub async fn run_server_with_logic_url(
+    profile_path: PathBuf,
+    bind_addr: String,
+    registry: Arc<PluginRegistry>,
+    logic_url: Option<String>,
+) -> Result<()> {
     let profile = ResetOrchestrator::load_board_profile(&profile_path)?;
-    let mcp = Arc::new(McpServer::new(profile, registry));
+    let mcp = Arc::new(McpServer::with_logic_url(profile, registry, logic_url));
 
     let state = Arc::new(AppState {
         mcp,
         bind_addr: bind_addr.clone(),
         busy: Mutex::new(()),
+        logic_busy: Mutex::new(()),
         attached_uarts: StdMutex::new(HashMap::new()),
         boot_pipeline: StdMutex::new(BootPipelineState::default()),
+        auto_burst: StdMutex::new(AutoBurstState::default()),
     });
 
     let listener = TcpListener::bind(&bind_addr).await?;
@@ -1424,6 +1461,218 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
                 ),
             }
+        }
+        ("GET", "/api/logic/status") => {
+            let mut st = state.mcp.logic_status_json().await;
+            let burst = state
+                .auto_burst
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("auto_burst".to_string(), serde_json::to_value(&burst).unwrap_or(Value::Null));
+            }
+            ("200 OK", "application/json", st.to_string())
+        }
+        ("POST", "/api/logic/capture") => {
+            let args: Value = if body.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}))
+            };
+            let _logic_guard = state.logic_busy.lock().await;
+            match state.mcp.logic_capture_run(&args).await {
+                Ok(res) => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({"ok":true,"capture":res}).to_string(),
+                ),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/logic/stop") => {
+            if let Ok(mut b) = state.auto_burst.lock() {
+                b.enabled = false;
+                b.generation += 1;
+            }
+            let args: Value = if body.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}))
+            };
+            let has_active = state
+                .mcp
+                .logic_last_capture()
+                .map(|c| c.active)
+                .unwrap_or(false)
+                || args.get("capture_id").is_some();
+            if has_active {
+                match state.mcp.logic_stop_and_export(&args).await {
+                    Ok(res) => (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({"ok":true,"capture":res,"auto_burst":false}).to_string(),
+                    ),
+                    Err(e) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                    ),
+                }
+            } else {
+                (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({"ok":true,"auto_burst":false}).to_string(),
+                )
+            }
+        }
+        ("POST", "/api/logic/burst") => {
+            let args: Value = if body.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}))
+            };
+            let enable = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let interval_ms = args
+                .get("interval_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_AUTO_BURST_INTERVAL_MS)
+                .clamp(0, 10000);
+            let duration_s = args
+                .get("duration_s")
+                .and_then(Value::as_f64)
+                .filter(|d| d.is_finite() && *d >= 0.05 && *d <= 30.0)
+                .unwrap_or(DEFAULT_AUTO_BURST_DURATION_S);
+            let my_gen = {
+                let mut b = state.auto_burst.lock().unwrap();
+                b.enabled = enable;
+                b.interval_ms = interval_ms;
+                b.duration_s = duration_s;
+                b.generation += 1;
+                if enable {
+                    b.last_error = None;
+                }
+                b.generation
+            };
+            if enable {
+                let st_bg = state.clone();
+                let mut cap_args = if args.is_object() {
+                    args.clone()
+                } else {
+                    serde_json::json!({})
+                };
+                cap_args["duration_s"] = serde_json::json!(duration_s);
+                tokio::spawn(async move {
+                    loop {
+                        let (still_on, gen_now, iv) = st_bg
+                            .auto_burst
+                            .lock()
+                            .map(|b| (b.enabled, b.generation, b.interval_ms))
+                            .unwrap_or((false, 0, DEFAULT_AUTO_BURST_INTERVAL_MS));
+                        if !still_on || gen_now != my_gen {
+                            break;
+                        }
+                        let cap_res = {
+                            let _logic_guard = st_bg.logic_busy.lock().await;
+                            let still_active = st_bg
+                                .auto_burst
+                                .lock()
+                                .map(|b| b.enabled && b.generation == my_gen)
+                                .unwrap_or(false);
+                            if !still_active {
+                                break;
+                            }
+                            st_bg.mcp.logic_capture_run(&cap_args).await
+                        };
+                        if let Err(e) = cap_res {
+                            if let Ok(mut b) = st_bg.auto_burst.lock() {
+                                if b.generation == my_gen {
+                                    b.last_error = Some(e.to_string());
+                                    b.enabled = false;
+                                }
+                            }
+                            break;
+                        }
+                        if iv > 0 {
+                            tokio::time::sleep(Duration::from_millis(iv)).await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                });
+            }
+            let burst = state.auto_burst.lock().map(|g| g.clone()).unwrap_or_default();
+            (
+                "200 OK",
+                "application/json",
+                serde_json::json!({"ok":true,"auto_burst":burst}).to_string(),
+            )
+        }
+        ("GET", "/api/logic/i2c") => {
+            let defaults = hil_core::resolve_logic_defaults(
+                Some(state.mcp.logic_client.url()),
+                &state.mcp.profile,
+            );
+            let snap = state.mcp.logic_last_capture();
+            let json = serde_json::json!({
+                "ok": true,
+                "capture_id": snap.as_ref().map(|s| s.capture_id.clone()),
+                "scl_channel": defaults.scl_channel,
+                "sda_channel": defaults.sda_channel,
+                "transactions": snap.map(|s| s.i2c_transactions).unwrap_or_default(),
+            });
+            ("200 OK", "application/json", json.to_string())
+        }
+        ("POST", "/api/logic/i2c") => {
+            let args: Value = if body.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}))
+            };
+            match state.mcp.logic_read_i2c_run(&args).await {
+                Ok(res) => (
+                    "200 OK",
+                    "application/json",
+                    serde_json::json!({"ok":true,"result":res}).to_string(),
+                ),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                ),
+            }
+        }
+        ("GET", "/api/logic/waveform") => {
+            let snap = state.mcp.logic_last_capture();
+            let json = match snap {
+                Some(s) => serde_json::json!({
+                    "ok": true,
+                    "capture_id": s.capture_id,
+                    "mode": s.mode,
+                    "sample_rate_hz": s.sample_rate_hz,
+                    "duration_s": s.duration_s,
+                    "channels": s.channels,
+                    "traces": s.traces,
+                    "i2c_transactions": s.i2c_transactions,
+                    "active": s.active,
+                }),
+                None => serde_json::json!({
+                    "ok": true,
+                    "capture_id": null,
+                    "traces": [],
+                    "i2c_transactions": [],
+                    "active": false,
+                }),
+            };
+            ("200 OK", "application/json", json.to_string())
         }
         _ => ("404 Not Found", "text/plain", "Not Found".to_string()),
     };
@@ -2072,6 +2321,45 @@ const INDEX_HTML: &str = r##"<!doctype html>
     background: #080A0F; border: 1px solid rgba(255,255,255,0.07); border-radius: 6px;
     padding: 8px; overflow: auto; font-size: 11px; color: #7DD3FC; white-space: pre-wrap;
   }
+
+  /* Logic Analyzer & I2C Pane */
+  .logic-body { display: flex; flex-direction: column; gap: 6px; height: 100%; min-height: 0; padding: 6px 8px; }
+  .logic-toolbar {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    background: #0B0E14; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 5px 8px;
+  }
+  .logic-ctrl { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: #94A3B8; }
+  .logic-ctrl select, .logic-ctrl input {
+    background: #111622; color: #E2E8F0; border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 4px; padding: 2px 5px; font-size: 10.5px;
+  }
+  .logic-split { display: grid; grid-template-columns: 1.5fr 1fr; gap: 8px; flex: 1; min-height: 0; }
+  .logic-wave-wrap {
+    position: relative; background: #070A10; border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 6px; min-height: 120px; overflow: hidden; cursor: crosshair;
+  }
+  #logicWaveCanvas { width: 100%; height: 100%; display: block; }
+  .logic-i2c-wrap {
+    background: #080A0F; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
+    overflow: auto; min-height: 0;
+  }
+  .logic-i2c-table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
+  .logic-i2c-table th {
+    position: sticky; top: 0; background: #161D2D; color: #94A3B8; text-align: left;
+    padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.08); font-weight: 600;
+  }
+  .logic-i2c-table td {
+    padding: 3px 6px; border-bottom: 1px solid rgba(255,255,255,0.04); color: #E2E8F0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .logic-i2c-table tr:hover td { background: #182032; cursor: pointer; }
+  .logic-badge {
+    font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.14);
+    background: #161D2D; color: #CBD5E1;
+  }
+  .logic-badge.live { background: rgba(16,185,129,0.18); border-color: #10B981; color: #6EE7B7; }
+  .logic-badge.offline { background: rgba(245,158,11,0.15); border-color: #F59E0B; color: #FCD34D; }
+  .win-btn.burst-on { background: #065F46; border-color: #10B981; color: #A7F3D0; }
 </style>
 </head>
 <body>
@@ -2261,6 +2549,91 @@ const INDEX_HTML: &str = r##"<!doctype html>
   </div>
 </div>
 
+<div id="win-logic" class="win" draggable="true" data-win="logic">
+  <div class="win-bar">
+    <div style="display:flex;align-items:center;gap:8px">
+      <span>Logic Analyzer &amp; I2C</span>
+      <span id="logicConnBadge" class="logic-badge offline">Logic 2: Checking...</span>
+      <span id="logicI2cCfg" class="logic-badge">I2C: SCL=CH0 SDA=CH1</span>
+    </div>
+    <div class="win-actions" onmousedown="event.stopPropagation()">
+      <button type="button" class="win-btn" onclick="logicZoom(1.5)" title="Zoom In">+</button>
+      <button type="button" class="win-btn" onclick="logicZoom(0.67)" title="Zoom Out">-</button>
+      <button type="button" class="win-btn" onclick="logicFit()" title="Fit Waveform">Fit</button>
+      <button type="button" class="win-btn" onclick="toggleFloat('win-logic')" title="Float or dock pane" aria-label="Float or dock Logic Analyzer &amp; I2C">Float</button>
+      <button type="button" class="win-btn win-min-btn" data-min-btn="win-logic" onclick="toggleMinimize('win-logic')" title="Minimize pane" aria-label="Minimize Logic Analyzer &amp; I2C" aria-pressed="false">─</button>
+      <button type="button" class="win-btn win-close-btn" onclick="closePane('win-logic')" title="Close pane" aria-label="Close Logic Analyzer &amp; I2C">✕</button>
+    </div>
+  </div>
+  <div class="win-body logic-body">
+    <div class="logic-toolbar">
+      <label class="logic-ctrl">Mode
+        <select id="logicMode">
+          <option value="timed">Timed</option>
+          <option value="digital_trigger">Digital Edge Trigger</option>
+          <option value="manual">Manual</option>
+        </select>
+      </label>
+      <label class="logic-ctrl">Rate
+        <select id="logicRate">
+          <option value="12000000" selected>12 MHz</option>
+          <option value="24000000">24 MHz</option>
+          <option value="6000000">6 MHz</option>
+          <option value="1000000">1 MHz</option>
+        </select>
+      </label>
+      <label class="logic-ctrl">Dur(s)
+        <input id="logicDuration" type="number" step="0.05" min="0.05" max="30" value="2.0" list="logicDurPresets" style="width:54px">
+        <datalist id="logicDurPresets">
+          <option value="0.25"></option>
+          <option value="0.5"></option>
+          <option value="1.0"></option>
+          <option value="2.0"></option>
+          <option value="5.0"></option>
+        </datalist>
+        <select id="logicDurPreset" onchange="if(this.value){document.getElementById('logicDuration').value=this.value;}" title="Duration presets">
+          <option value="">Preset</option>
+          <option value="0.25">0.25s</option>
+          <option value="0.5">0.5s</option>
+          <option value="1.0">1s</option>
+          <option value="2.0">2s</option>
+          <option value="5.0">5s</option>
+        </select>
+      </label>
+      <label class="logic-ctrl">Trig
+        <select id="logicTrigCh">
+          <option value="0">CH0</option><option value="1">CH1</option><option value="2">CH2</option><option value="3">CH3</option>
+          <option value="4">CH4</option><option value="5">CH5</option><option value="6">CH6</option><option value="7">CH7</option>
+        </select>
+        <select id="logicTrigEdge">
+          <option value="falling">Falling</option>
+          <option value="rising">Rising</option>
+        </select>
+      </label>
+      <button type="button" class="win-btn primary" id="logicCaptureBtn" onclick="startLogicCapture()">Capture</button>
+      <button type="button" class="win-btn" id="logicStopBtn" onclick="stopLogicCapture()">Stop</button>
+      <button type="button" class="win-btn" id="logicBurstBtn" onclick="toggleAutoBurst()">Auto-Burst: OFF</button>
+      <button type="button" class="win-btn" onclick="readLogicI2c()">Read I2C</button>
+      <span id="logicCursorInfo" class="mono" style="margin-left:auto;font-size:10px;color:#7DD3FC">Cursor: --</span>
+    </div>
+    <div class="logic-split">
+      <div class="logic-wave-wrap" id="logicWaveWrap">
+        <canvas id="logicWaveCanvas"></canvas>
+      </div>
+      <div class="logic-i2c-wrap">
+        <table class="logic-i2c-table">
+          <thead>
+            <tr><th>Time (ms)</th><th>Addr</th><th>R/W</th><th>Payload</th><th>ACK</th></tr>
+          </thead>
+          <tbody id="logicI2cBody">
+            <tr><td colspan="5" style="color:#64748B;text-align:center;padding:14px">No I2C frames captured yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const UARTS = [
   { port: 'COM9', label: 'Main UART0 (RBL/SBL)' },
@@ -2279,9 +2652,10 @@ let pollTimer = null;
 const PANE_META = [
   { id: 'win-rails', title: 'Hardware Rails & Ports' },
   { id: 'win-stage', title: 'Wokwi 2D Bench Twin & Multi-UART Stage' },
-  { id: 'win-timeline', title: 'Session MCP Tool Timeline' }
+  { id: 'win-timeline', title: 'Session MCP Tool Timeline' },
+  { id: 'win-logic', title: 'Logic Analyzer & I2C' }
 ];
-const DEFAULT_DOCK = { 'win-rails': 'left', 'win-stage': 'center', 'win-timeline': 'bottom' };
+const DEFAULT_DOCK = { 'win-rails': 'left', 'win-stage': 'center', 'win-timeline': 'bottom', 'win-logic': 'bottom' };
 const DEFAULT_LEFT_WIDTH = 240;
 const DEFAULT_BOTTOM_HEIGHT = 210;
 const VALID_ZONES = ['left', 'center', 'bottom'];
@@ -3371,13 +3745,404 @@ async function refresh() {
   renderBootPipeline(d);
   renderUarts(d);
   renderTimeline(d);
+  refreshLogicStatus().catch(() => {});
 }
+
+// --- Logic Analyzer & I2C Interactive Viewer ---
+let logicState = {
+  connected: false,
+  autoBurst: false,
+  traces: [],
+  i2c: [],
+  tMin: 0,
+  tMax: 0.01,
+  viewStart: 0,
+  viewEnd: 0.01,
+  cursorT: null,
+  cursorT2: null,
+  dragging: false,
+  dragX: 0,
+  dragStart: 0,
+  dragEnd: 0,
+  lastCaptureId: null,
+  lastCaptureTs: null
+};
+
+async function refreshLogicStatus() {
+  const r = await fetch('/api/logic/status');
+  const d = await r.json();
+  logicState.connected = !!d.connected;
+  logicState.autoBurst = !!(d.auto_burst && d.auto_burst.enabled);
+  const badge = document.getElementById('logicConnBadge');
+  if (badge) {
+    badge.className = 'logic-badge ' + (d.connected ? 'live' : 'offline');
+    const devCount = Array.isArray(d.devices) ? d.devices.length : 0;
+    badge.textContent = d.connected
+      ? `Logic 2: Live (${devCount} dev)`
+      : `Logic 2: Offline (${d.mcp_url || '127.0.0.1:10530'})`;
+  }
+  const cfgBadge = document.getElementById('logicI2cCfg');
+  if (cfgBadge && d.defaults) {
+    cfgBadge.textContent = `I2C: SCL=CH${d.defaults.scl_channel} SDA=CH${d.defaults.sda_channel}`;
+  }
+  const burstBtn = document.getElementById('logicBurstBtn');
+  if (burstBtn) {
+    const durLabel = (d.auto_burst && d.auto_burst.duration_s) ? `${d.auto_burst.duration_s}s` : '0.25s';
+    burstBtn.textContent = logicState.autoBurst ? `Auto-Burst: ON (${durLabel})` : 'Auto-Burst: OFF';
+    burstBtn.classList.toggle('burst-on', logicState.autoBurst);
+  }
+  const cap = d.last_capture;
+  if (cap && (cap.capture_id !== logicState.lastCaptureId || cap.timestamp_ms !== logicState.lastCaptureTs)) {
+    applyLogicCapture(cap);
+  }
+}
+
+function applyLogicCapture(cap) {
+  if (!cap) return;
+  logicState.lastCaptureId = cap.capture_id || null;
+  logicState.lastCaptureTs = cap.timestamp_ms || null;
+  logicState.traces = Array.isArray(cap.traces) ? cap.traces : [];
+  logicState.i2c = Array.isArray(cap.i2c_transactions) ? cap.i2c_transactions : [];
+  let tMin = Infinity, tMax = -Infinity;
+  for (const tr of logicState.traces) {
+    for (const pt of (tr.transitions || [])) {
+      if (pt.time_s < tMin) tMin = pt.time_s;
+      if (pt.time_s > tMax) tMax = pt.time_s;
+    }
+  }
+  for (const tx of logicState.i2c) {
+    if (tx.timestamp_s < tMin) tMin = tx.timestamp_s;
+    const endT = tx.timestamp_s + (tx.duration_s || 0.0001);
+    if (endT > tMax) tMax = endT;
+  }
+  if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
+    tMin = 0; tMax = Number(cap.duration_s) || 0.01;
+  }
+  logicState.tMin = tMin;
+  logicState.tMax = tMax;
+  logicState.viewStart = tMin;
+  logicState.viewEnd = tMax;
+  renderLogicI2cTable();
+  renderLogicWaveform();
+}
+
+function logicCapturePayload() {
+  return {
+    mode: document.getElementById('logicMode')?.value || 'timed',
+    sample_rate_hz: Number(document.getElementById('logicRate')?.value || 12000000),
+    duration_s: Number(document.getElementById('logicDuration')?.value || 2.0),
+    trigger_channel: Number(document.getElementById('logicTrigCh')?.value || 0),
+    trigger_edge: document.getElementById('logicTrigEdge')?.value || 'falling',
+    decode_i2c: true,
+    export_raw: true
+  };
+}
+
+async function startLogicCapture() {
+  const btn = document.getElementById('logicCaptureBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/logic/capture', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(logicCapturePayload())
+    });
+    const d = await r.json();
+    if (d.ok && d.capture) applyLogicCapture(d.capture);
+    await refreshLogicStatus();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function stopLogicCapture() {
+  const r = await fetch('/api/logic/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  const d = await r.json();
+  if (d.ok && d.capture) applyLogicCapture(d.capture);
+  await refreshLogicStatus();
+}
+
+async function toggleAutoBurst() {
+  const next = !logicState.autoBurst;
+  const payload = { ...logicCapturePayload(), duration_s: 0.25, enabled: next, interval_ms: 25 };
+  await fetch('/api/logic/burst', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  await refreshLogicStatus();
+}
+
+async function readLogicI2c() {
+  const r = await fetch('/api/logic/i2c', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...logicCapturePayload(), include_traces: true })
+  });
+  const d = await r.json();
+  if (d.ok && d.result) {
+    logicState.i2c = d.result.transactions || [];
+    if (Array.isArray(d.result.traces) && d.result.traces.length) {
+      logicState.traces = d.result.traces;
+    }
+    renderLogicI2cTable();
+    renderLogicWaveform();
+  }
+}
+
+function logicZoom(factor) {
+  const span = logicState.viewEnd - logicState.viewStart;
+  if (span <= 0) return;
+  const mid = logicState.cursorT != null && logicState.cursorT >= logicState.viewStart && logicState.cursorT <= logicState.viewEnd
+    ? logicState.cursorT
+    : (logicState.viewStart + logicState.viewEnd) / 2;
+  const newSpan = Math.max(1e-7, Math.min(logicState.tMax - logicState.tMin, span / factor));
+  const ratio = (mid - logicState.viewStart) / span;
+  logicState.viewStart = Math.max(logicState.tMin, mid - ratio * newSpan);
+  logicState.viewEnd = Math.min(logicState.tMax, logicState.viewStart + newSpan);
+  renderLogicWaveform();
+}
+
+function logicFit() {
+  logicState.viewStart = logicState.tMin;
+  logicState.viewEnd = logicState.tMax;
+  renderLogicWaveform();
+}
+
+function focusI2cTransaction(idx) {
+  const tx = logicState.i2c[idx];
+  if (!tx) return;
+  const dur = Math.max(tx.duration_s || 0.0002, 0.0001);
+  const pad = dur * 2.5;
+  logicState.viewStart = Math.max(logicState.tMin, tx.timestamp_s - pad);
+  logicState.viewEnd = Math.min(logicState.tMax, tx.timestamp_s + dur + pad);
+  logicState.cursorT = tx.timestamp_s;
+  updateLogicCursorReadout();
+  renderLogicWaveform();
+}
+
+function updateLogicCursorReadout() {
+  const el = document.getElementById('logicCursorInfo');
+  if (!el) return;
+  if (logicState.cursorT == null) {
+    el.textContent = 'Cursor: --';
+    return;
+  }
+  const tMs = (logicState.cursorT * 1000).toFixed(4);
+  if (logicState.cursorT2 != null) {
+    const dtMs = ((logicState.cursorT2 - logicState.cursorT) * 1000).toFixed(4);
+    el.textContent = `T1=${tMs}ms Δ=${dtMs}ms`;
+  } else {
+    el.textContent = `T=${tMs}ms`;
+  }
+}
+
+function renderLogicI2cTable() {
+  const tbody = document.getElementById('logicI2cBody');
+  if (!tbody) return;
+  if (!logicState.i2c.length) {
+    tbody.innerHTML = '<tr><td colspan="5" style="color:#64748B;text-align:center;padding:14px">No I2C frames captured yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = logicState.i2c.map((tx, idx) => {
+    const tMs = (Number(tx.timestamp_s || 0) * 1000).toFixed(3);
+    const bytes = (tx.data_hex || []).join(' ') || '--';
+    const ackHtml = tx.ack
+      ? '<span style="color:#34D399">ACK</span>'
+      : '<span style="color:#F87171">NACK</span>';
+    return `<tr onclick="focusI2cTransaction(${idx})">
+      <td>${tMs}</td>
+      <td>${esc(tx.address || '--')}</td>
+      <td>${esc(tx.direction || 'W')}</td>
+      <td>${esc(bytes)}</td>
+      <td>${ackHtml}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderLogicWaveform() {
+  const canvas = document.getElementById('logicWaveCanvas');
+  const wrap = document.getElementById('logicWaveWrap');
+  if (!canvas || !wrap) return;
+  const rect = wrap.getBoundingClientRect();
+  const w = Math.max(240, Math.floor(rect.width));
+  const h = Math.max(120, Math.floor(rect.height));
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  ctx.fillStyle = '#070A10';
+  ctx.fillRect(0, 0, w, h);
+
+  const gutter = 108;
+  const plotW = Math.max(60, w - gutter - 8);
+  const t0 = logicState.viewStart;
+  const t1 = logicState.viewEnd > t0 ? logicState.viewEnd : t0 + 0.001;
+  const toX = t => gutter + ((t - t0) / (t1 - t0)) * plotW;
+
+  // Grid & time ruler
+  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.fillStyle = '#64748B';
+  ctx.font = '10px ui-monospace, monospace';
+  for (let i = 0; i <= 4; i++) {
+    const x = gutter + (plotW * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(x, 16);
+    ctx.lineTo(x, h);
+    ctx.stroke();
+    const tv = t0 + ((t1 - t0) * i) / 4;
+    ctx.fillText(`${(tv * 1000).toFixed(2)}ms`, x + 2, 11);
+  }
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath();
+  ctx.moveTo(gutter, 0);
+  ctx.lineTo(gutter, h);
+  ctx.stroke();
+
+  const traces = logicState.traces;
+  if (!traces.length) {
+    ctx.fillStyle = '#64748B';
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.fillText('No digital waveform loaded. Click Capture or Read I2C.', gutter + 14, h / 2);
+    return;
+  }
+
+  const topPad = 24;
+  const rowH = Math.max(22, Math.min(44, Math.floor((h - topPad - 6) / traces.length)));
+  const colors = ['#38BDF8', '#34D399', '#FBBF24', '#F87171', '#A78BFA', '#FB923C', '#2DD4BF', '#E879F9'];
+
+  traces.forEach((tr, idx) => {
+    const yTop = topPad + idx * rowH;
+    const yHi = yTop + 6;
+    const yLo = yTop + rowH - 6;
+    ctx.fillStyle = '#CBD5E1';
+    ctx.font = '10px ui-monospace, monospace';
+    ctx.fillText(`CH${tr.channel} ${tr.label}`.slice(0, 14), 6, yTop + rowH / 2 + 3);
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.beginPath();
+    ctx.moveTo(gutter, yTop + rowH);
+    ctx.lineTo(w, yTop + rowH);
+    ctx.stroke();
+
+    const pts = tr.transitions || [];
+    if (!pts.length) return;
+    ctx.strokeStyle = colors[tr.channel % colors.length];
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    let prevY = pts[0].value ? yHi : yLo;
+    ctx.moveTo(gutter, prevY);
+    for (const pt of pts) {
+      const x = Math.max(gutter, Math.min(w, toX(pt.time_s)));
+      const y = pt.value ? yHi : yLo;
+      ctx.lineTo(x, prevY);
+      ctx.lineTo(x, y);
+      prevY = y;
+    }
+    ctx.lineTo(w, prevY);
+    ctx.stroke();
+  });
+
+  // Decoded I2C protocol bubble overlay
+  for (const tx of logicState.i2c) {
+    const x1 = toX(tx.timestamp_s);
+    const x2 = toX(tx.timestamp_s + (tx.duration_s || (t1 - t0) * 0.04));
+    if (x2 < gutter || x1 > w) continue;
+    const bx = Math.max(gutter, x1);
+    const bw = Math.max(36, Math.min(w - bx, x2 - bx));
+    ctx.fillStyle = tx.ack ? 'rgba(16,185,129,0.22)' : 'rgba(239,68,68,0.25)';
+    ctx.strokeStyle = tx.ack ? '#10B981' : '#EF4444';
+    ctx.lineWidth = 1;
+    ctx.fillRect(bx, 16, bw, 14);
+    ctx.strokeRect(bx, 16, bw, 14);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.font = '9.5px ui-monospace, monospace';
+    const label = `${tx.address} ${tx.direction} ${(tx.data_hex || []).slice(0, 2).join(' ')}`;
+    ctx.fillText(label.slice(0, Math.max(4, Math.floor(bw / 6))), bx + 3, 26);
+  }
+
+  // Cursors
+  if (logicState.cursorT != null) {
+    const cx = toX(logicState.cursorT);
+    if (cx >= gutter && cx <= w) {
+      ctx.strokeStyle = '#FACC15';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, 14);
+      ctx.lineTo(cx, h);
+      ctx.stroke();
+    }
+  }
+  if (logicState.cursorT2 != null) {
+    const cx2 = toX(logicState.cursorT2);
+    if (cx2 >= gutter && cx2 <= w) {
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx2, 14);
+      ctx.lineTo(cx2, h);
+      ctx.stroke();
+    }
+  }
+}
+
+(function initLogicCanvasEvents() {
+  const wrap = document.getElementById('logicWaveWrap');
+  if (!wrap) return;
+  const gutter = 108;
+  const xToTime = clientX => {
+    const rect = wrap.getBoundingClientRect();
+    const plotW = Math.max(60, rect.width - gutter - 8);
+    const rel = Math.max(0, Math.min(1, (clientX - rect.left - gutter) / plotW));
+    return logicState.viewStart + rel * (logicState.viewEnd - logicState.viewStart);
+  };
+  wrap.addEventListener('wheel', e => {
+    e.preventDefault();
+    logicState.cursorT = xToTime(e.clientX);
+    logicZoom(e.deltaY < 0 ? 1.25 : 0.8);
+    updateLogicCursorReadout();
+  }, { passive: false });
+  wrap.addEventListener('mousedown', e => {
+    logicState.dragging = true;
+    logicState.dragX = e.clientX;
+    logicState.dragStart = logicState.viewStart;
+    logicState.dragEnd = logicState.viewEnd;
+    if (e.shiftKey) logicState.cursorT2 = xToTime(e.clientX);
+    else logicState.cursorT = xToTime(e.clientX);
+    updateLogicCursorReadout();
+    renderLogicWaveform();
+  });
+  window.addEventListener('mousemove', e => {
+    if (!logicState.dragging) return;
+    const rect = wrap.getBoundingClientRect();
+    const plotW = Math.max(60, rect.width - gutter - 8);
+    const dx = e.clientX - logicState.dragX;
+    const span = logicState.dragEnd - logicState.dragStart;
+    const dt = -(dx / plotW) * span;
+    let ns = logicState.dragStart + dt;
+    let ne = logicState.dragEnd + dt;
+    if (ns < logicState.tMin) { ne += logicState.tMin - ns; ns = logicState.tMin; }
+    if (ne > logicState.tMax) { ns -= ne - logicState.tMax; ne = logicState.tMax; }
+    logicState.viewStart = Math.max(logicState.tMin, ns);
+    logicState.viewEnd = Math.min(logicState.tMax, ne);
+    renderLogicWaveform();
+  });
+  window.addEventListener('mouseup', () => { logicState.dragging = false; });
+  window.addEventListener('resize', () => renderLogicWaveform());
+})();
 
 async function pollLoop() {
   try {
     await refresh();
   } finally {
-    const delay = lastStatus?.boot_pipeline?.active ? 350 : 2500;
+    const delay = (lastStatus?.boot_pipeline?.active || logicState.autoBurst) ? 250 : 2500;
     pollTimer = setTimeout(pollLoop, delay);
   }
 }
@@ -3761,5 +4526,210 @@ mod tests {
         assert!(INDEX_HTML.contains("/ws/uart"));
         assert!(INDEX_HTML.contains("uartSockets"));
         assert!(INDEX_HTML.contains("WS LIVE"));
+    }
+
+    #[test]
+    fn studio_html_has_dockable_logic_analyzer_and_i2c_pane() {
+        assert!(INDEX_HTML.contains("id=\"win-logic\""));
+        assert!(INDEX_HTML.contains("toggleMinimize('win-logic')"));
+        assert!(INDEX_HTML.contains("closePane('win-logic')"));
+        assert!(INDEX_HTML.contains("toggleFloat('win-logic')"));
+        assert!(INDEX_HTML.contains("/api/logic/status"));
+        assert!(INDEX_HTML.contains("/api/logic/capture"));
+        assert!(INDEX_HTML.contains("/api/logic/stop"));
+        assert!(INDEX_HTML.contains("/api/logic/burst"));
+        assert!(INDEX_HTML.contains("/api/logic/i2c"));
+        assert!(INDEX_HTML.contains("id=\"logicWaveCanvas\""));
+        assert!(INDEX_HTML.contains("id=\"logicI2cBody\""));
+        assert!(INDEX_HTML.contains("Auto-Burst"));
+    }
+
+    #[tokio::test]
+    async fn studio_api_logic_endpoints_work_with_mock_logic2() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use hil_core::PluginRegistry;
+        use hil_mcp::McpServer;
+        use serde_json::Value;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // Spawn mock Saleae Logic 2 Streamable HTTP MCP server
+        let logic_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let logic_addr = logic_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = logic_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        reader.read_exact(&mut body_buf).await.unwrap();
+                    }
+                    let req: Value = serde_json::from_slice(&body_buf).unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = req.get("id").cloned();
+
+                    if method == "notifications/initialized" {
+                        let _ = sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+
+                    let rpc_resp = match method {
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "protocolVersion": "2024-11-05", "capabilities": { "tools": {} } }
+                        }),
+                        "tools/call" => {
+                            let tool_name = req["params"]["name"].as_str().unwrap_or("");
+                            let args = &req["params"]["arguments"];
+                            let payload = match tool_name {
+                                "get_devices" => serde_json::json!({
+                                    "devices": [{ "device_id": "STUDIO-MOCK-8CH", "device_type": "Logic 8" }]
+                                }),
+                                "start_capture" => serde_json::json!({
+                                    "capture_id": "cap_studio_1",
+                                    "capture_mode": args["capture_mode"]
+                                }),
+                                "wait_capture" | "stop_capture" | "close_capture" | "remove_analyzer" => serde_json::json!({ "ok": true }),
+                                "add_analyzer" => serde_json::json!({ "analyzer_id": "ana_studio_i2c" }),
+                                "export_data_table_csv" => {
+                                    let fp = args["filepath"].as_str().unwrap();
+                                    std::fs::write(
+                                        fp,
+                                        "name,type,start_time,duration,ack,address,read,data\nI2C,start,0.002,0.00001,,,,\nI2C,address,0.00201,0.00002,true,0x50,true,\nI2C,data,0.00203,0.00002,true,,,0x3C\nI2C,stop,0.00205,0.00001,,,,\n",
+                                    ).unwrap();
+                                    serde_json::json!({ "exported": true })
+                                }
+                                "export_raw_data_csv" => {
+                                    let dir = args["directory"].as_str().unwrap();
+                                    std::fs::create_dir_all(dir).unwrap();
+                                    std::fs::write(
+                                        std::path::Path::new(dir).join("digital.csv"),
+                                        "Time [s],Channel 0,Channel 1\n0.000,1,1\n0.001,0,1\n0.002,1,0\n",
+                                    ).unwrap();
+                                    serde_json::json!({ "exported": true })
+                                }
+                                _ => serde_json::json!({}),
+                            };
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                            })
+                        }
+                        _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } }),
+                    };
+                    let body = rpc_resp.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Spawn Studio HTTP server wired to mock Logic 2
+        let profile = hil_proto::BoardProfile {
+            id: "am62x_sk".to_string(),
+            display_name: "Test AM62x-SK".to_string(),
+            soc: "AM62X".to_string(),
+            probe: None,
+            observers: vec![],
+            reset_chain: vec![],
+            logic: None,
+        };
+        let mcp = Arc::new(McpServer::with_logic_url(
+            profile,
+            Arc::new(PluginRegistry::new()),
+            Some(format!("http://{}", logic_addr)),
+        ));
+        let state = Arc::new(super::AppState {
+            mcp,
+            bind_addr: "127.0.0.1:0".to_string(),
+            busy: tokio::sync::Mutex::new(()),
+            logic_busy: tokio::sync::Mutex::new(()),
+            attached_uarts: std::sync::Mutex::new(HashMap::new()),
+            boot_pipeline: std::sync::Mutex::new(BootPipelineState::default()),
+            auto_burst: std::sync::Mutex::new(super::AutoBurstState::default()),
+        });
+        let studio_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let studio_addr = studio_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = studio_listener.accept().await else { break; };
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let _ = super::handle_conn(s, st).await;
+                });
+            }
+        });
+
+        async fn http_call(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> Value {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                method, path, addr, body.len(), body
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            let body_part = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            serde_json::from_str(body_part).unwrap()
+        }
+
+        let st = http_call(studio_addr, "GET", "/api/logic/status", "").await;
+        assert_eq!(st["connected"], true);
+        assert_eq!(st["devices"][0]["device_id"], "STUDIO-MOCK-8CH");
+
+        let cap = http_call(
+            studio_addr,
+            "POST",
+            "/api/logic/capture",
+            r#"{"mode":"digital_trigger","trigger_channel":0,"trigger_edge":"falling"}"#,
+        ).await;
+        assert_eq!(cap["ok"], true);
+        assert_eq!(cap["capture"]["capture_id"], "cap_studio_1");
+        assert_eq!(cap["capture"]["mode"], "digital_trigger");
+
+        let i2c = http_call(studio_addr, "GET", "/api/logic/i2c", "").await;
+        assert_eq!(i2c["ok"], true);
+        assert_eq!(i2c["transactions"][0]["address"], "0x50");
+        assert_eq!(i2c["transactions"][0]["direction"], "R");
+
+        let wave = http_call(studio_addr, "GET", "/api/logic/waveform", "").await;
+        assert_eq!(wave["ok"], true);
+        assert_eq!(wave["traces"].as_array().unwrap().len(), 2);
+
+        let burst_on = http_call(studio_addr, "POST", "/api/logic/burst", r#"{"enabled":true}"#).await;
+        assert_eq!(burst_on["ok"], true);
+        assert_eq!(burst_on["auto_burst"]["enabled"], true);
+        assert_eq!(burst_on["auto_burst"]["duration_s"], 0.25);
+        assert_eq!(burst_on["auto_burst"]["interval_ms"], 25);
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let stop = http_call(studio_addr, "POST", "/api/logic/stop", "{}").await;
+        assert_eq!(stop["ok"], true);
+        assert_eq!(stop["auto_burst"], false);
     }
 }

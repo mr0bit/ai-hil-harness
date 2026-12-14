@@ -4,7 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use hil_core::{PluginRegistry, ResetOrchestrator};
+use hil_core::logic2::{
+    extract_analyzer_id, extract_capture_id, find_first_csv_in_dir, make_temp_export_dir,
+    parse_i2c_data_table_csv, parse_raw_digital_csv,
+};
+use hil_core::{
+    resolve_logic_defaults, DigitalChannelTrace, DigitalTriggerEdge, I2cTransaction, Logic2Client,
+    LogicCaptureMode, PluginRegistry, ResetOrchestrator,
+};
 use hil_proto::{BoardProfile, ResetMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -164,12 +171,27 @@ pub fn force_kill_pid(pid: u32) -> Result<()> {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LogicCaptureSnapshot {
+    pub capture_id: String,
+    pub mode: String,
+    pub sample_rate_hz: u64,
+    pub duration_s: f64,
+    pub channels: Vec<u8>,
+    pub traces: Vec<DigitalChannelTrace>,
+    pub i2c_transactions: Vec<I2cTransaction>,
+    pub timestamp_ms: u128,
+    pub active: bool,
+}
+
 pub struct McpServer {
     pub profile: BoardProfile,
     pub registry: Arc<PluginRegistry>,
     pub orchestrator: Arc<ResetOrchestrator>,
+    pub logic_client: Arc<Logic2Client>,
     tool_logs: Mutex<VecDeque<ToolLogEntry>>,
     uart_events: Mutex<VecDeque<UartTrafficEntry>>,
+    logic_last_capture: Mutex<Option<LogicCaptureSnapshot>>,
     next_id: Mutex<u64>,
 }
 
@@ -192,14 +214,38 @@ fn now_ms() -> u128 {
 
 impl McpServer {
     pub fn new(profile: BoardProfile, registry: Arc<PluginRegistry>) -> Self {
+        Self::with_logic_url(profile, registry, None)
+    }
+
+    pub fn with_logic_url(
+        profile: BoardProfile,
+        registry: Arc<PluginRegistry>,
+        logic_url_override: Option<String>,
+    ) -> Self {
         let orchestrator = Arc::new(ResetOrchestrator::new(registry.clone()));
+        let logic_client = Arc::new(Logic2Client::from_profile(
+            logic_url_override.as_deref(),
+            &profile,
+        ));
         Self {
             profile,
             registry,
             orchestrator,
+            logic_client,
             tool_logs: Mutex::new(VecDeque::with_capacity(MAX_TOOL_LOGS)),
             uart_events: Mutex::new(VecDeque::with_capacity(MAX_UART_EVENTS)),
+            logic_last_capture: Mutex::new(None),
             next_id: Mutex::new(1),
+        }
+    }
+
+    pub fn logic_last_capture(&self) -> Option<LogicCaptureSnapshot> {
+        self.logic_last_capture.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_logic_last_capture(&self, snap: LogicCaptureSnapshot) {
+        if let Ok(mut guard) = self.logic_last_capture.lock() {
+            *guard = Some(snap);
         }
     }
 
@@ -393,6 +439,59 @@ impl McpServer {
                             "properties": {
                                 "port": { "type": "string", "description": "Serial port name (defaults to profile uart_banner port or COM9)" },
                                 "pid": { "type": "integer", "description": "Optional specific PID to force-kill" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "logic_status",
+                        "description": "Check Saleae Logic 2 Streamable HTTP MCP connectivity, connected devices, and board profile logic defaults.",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "logic_capture",
+                        "description": "Start a Saleae Logic 2 digital capture (timed, manual, or digital_trigger) using board profile channel/rate defaults, and optionally export raw digital transitions and decoded I2C frames.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "mode": { "type": "string", "enum": ["timed", "manual", "digital_trigger"], "default": "timed" },
+                                "sample_rate_hz": { "type": "integer", "description": "Digital sample rate in Hz (defaults to board profile)" },
+                                "duration_s": { "type": "number", "description": "Capture duration in seconds (defaults to board profile)" },
+                                "channels": { "type": "array", "items": { "type": "integer" }, "description": "Digital channels to capture (defaults to enabled channels in board profile)" },
+                                "trigger_channel": { "type": "integer", "description": "Trigger channel for digital_trigger mode" },
+                                "trigger_edge": { "type": "string", "enum": ["rising", "falling"], "default": "falling" },
+                                "decode_i2c": { "type": "boolean", "default": true },
+                                "export_raw": { "type": "boolean", "default": true },
+                                "device_id": { "type": "string" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "logic_stop_capture",
+                        "description": "Stop an active manual Saleae Logic 2 capture, wait for completion, export raw/I2C data, and close the capture.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "capture_id": { "type": "string", "description": "Capture ID (defaults to last active capture)" },
+                                "decode_i2c": { "type": "boolean", "default": true },
+                                "export_raw": { "type": "boolean", "default": true }
+                            }
+                        }
+                    },
+                    {
+                        "name": "logic_read_i2c",
+                        "description": "Capture (or analyze an existing capture_id) and decode I2C transactions using board profile SCL/SDA defaults.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "capture_id": { "type": "string", "description": "Optional existing capture ID to analyze" },
+                                "scl_channel": { "type": "integer", "description": "SCL channel (defaults to board profile i2c.scl_channel)" },
+                                "sda_channel": { "type": "integer", "description": "SDA channel (defaults to board profile i2c.sda_channel)" },
+                                "mode": { "type": "string", "enum": ["timed", "digital_trigger"], "default": "timed" },
+                                "sample_rate_hz": { "type": "integer" },
+                                "duration_s": { "type": "number" },
+                                "trigger_channel": { "type": "integer" },
+                                "trigger_edge": { "type": "string", "enum": ["rising", "falling"], "default": "falling" },
+                                "include_traces": { "type": "boolean", "default": false }
                             }
                         }
                     }
@@ -655,13 +754,417 @@ impl McpServer {
                 let text = serde_json::to_string_pretty(&val)?;
                 Ok((val, text))
             }
+            "logic_status" => {
+                let val = self.logic_status_json().await;
+                let text = serde_json::to_string_pretty(&val)?;
+                Ok((val, text))
+            }
+            "logic_capture" => {
+                let val = self.logic_capture_run(args).await?;
+                let text = serde_json::to_string_pretty(&val)?;
+                Ok((val, text))
+            }
+            "logic_stop_capture" => {
+                let val = self.logic_stop_and_export(args).await?;
+                let text = serde_json::to_string_pretty(&val)?;
+                Ok((val, text))
+            }
+            "logic_read_i2c" => {
+                let val = self.logic_read_i2c_run(args).await?;
+                let text = serde_json::to_string_pretty(&val)?;
+                Ok((val, text))
+            }
             other => Err(anyhow::anyhow!("Unknown tool: {}", other)),
         }
+    }
+
+    pub async fn logic_status_json(&self) -> Value {
+        let defaults = resolve_logic_defaults(None, &self.profile);
+        let last = self.logic_last_capture();
+        match self.logic_client.status_probe().await {
+            Ok((backend, active_url, app_info, devices)) => json!({
+                "connected": true,
+                "backend": backend.as_str(),
+                "endpoint": active_url,
+                "mcp_url": active_url,
+                "app_info": app_info,
+                "devices": devices.get("devices").cloned().unwrap_or(devices),
+                "defaults": defaults,
+                "last_capture": last,
+            }),
+            Err(e) => json!({
+                "connected": false,
+                "backend": defaults.backend,
+                "endpoint": self.logic_client.url(),
+                "mcp_url": self.logic_client.url(),
+                "error": e.to_string(),
+                "devices": [],
+                "defaults": defaults,
+                "last_capture": last,
+            }),
+        }
+    }
+
+    pub async fn logic_capture_run(&self, args: &Value) -> Result<Value> {
+        let defaults = resolve_logic_defaults(Some(self.logic_client.url()), &self.profile);
+        let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("timed");
+        let mode = match mode_str {
+            "manual" => LogicCaptureMode::Manual,
+            "digital_trigger" | "trigger" => LogicCaptureMode::DigitalTrigger,
+            _ => LogicCaptureMode::Timed,
+        };
+        let sample_rate_hz = args
+            .get("sample_rate_hz")
+            .and_then(Value::as_u64)
+            .unwrap_or(defaults.sample_rate_hz);
+        let duration_s = args
+            .get("duration_s")
+            .and_then(Value::as_f64)
+            .unwrap_or(defaults.duration_s);
+        let channels: Vec<u8> = args
+            .get("channels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().map(|n| n as u8))
+                    .collect()
+            })
+            .filter(|v: &Vec<u8>| !v.is_empty())
+            .unwrap_or_else(|| {
+                defaults
+                    .channels
+                    .iter()
+                    .filter(|c| c.enabled)
+                    .map(|c| c.channel)
+                    .collect()
+            });
+        let trigger_channel = args
+            .get("trigger_channel")
+            .and_then(Value::as_u64)
+            .map(|n| n as u8)
+            .or(Some(defaults.scl_channel));
+        let trigger_edge = match args
+            .get("trigger_edge")
+            .and_then(Value::as_str)
+            .unwrap_or("falling")
+        {
+            "rising" => DigitalTriggerEdge::Rising,
+            _ => DigitalTriggerEdge::Falling,
+        };
+        let device_id = args.get("device_id").and_then(Value::as_str);
+        let decode_i2c = args
+            .get("decode_i2c")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let export_raw = args
+            .get("export_raw")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let started = self
+            .logic_client
+            .start_capture(
+                mode,
+                sample_rate_hz,
+                Some(duration_s),
+                &channels,
+                trigger_channel,
+                Some(trigger_edge),
+                device_id,
+            )
+            .await?;
+        let capture_id = extract_capture_id(&started)
+            .ok_or_else(|| anyhow::anyhow!("Logic 2 start_capture returned no capture_id: {}", started))?;
+
+        if mode == LogicCaptureMode::Manual {
+            let snap = LogicCaptureSnapshot {
+                capture_id: capture_id.clone(),
+                mode: mode_str.to_string(),
+                sample_rate_hz,
+                duration_s,
+                channels: channels.clone(),
+                traces: Vec::new(),
+                i2c_transactions: Vec::new(),
+                timestamp_ms: now_ms(),
+                active: true,
+            };
+            self.set_logic_last_capture(snap.clone());
+            return serde_json::to_value(&snap).map_err(Into::into);
+        }
+
+        let wait_timeout = (duration_s + 10.0).max(5.0);
+        if let Err(e) = self
+            .logic_client
+            .wait_capture(&capture_id, Some(wait_timeout))
+            .await
+        {
+            let _ = self.logic_client.stop_capture(&capture_id).await;
+            let _ = self.logic_client.close_capture(&capture_id).await;
+            return Err(e);
+        }
+
+        let snap = self
+            .export_and_close_capture(
+                &capture_id,
+                mode_str,
+                sample_rate_hz,
+                duration_s,
+                &channels,
+                defaults.scl_channel,
+                defaults.sda_channel,
+                decode_i2c,
+                export_raw,
+                true,
+            )
+            .await?;
+        self.set_logic_last_capture(snap.clone());
+        serde_json::to_value(&snap).map_err(Into::into)
+    }
+
+    pub async fn logic_stop_and_export(&self, args: &Value) -> Result<Value> {
+        let defaults = resolve_logic_defaults(Some(self.logic_client.url()), &self.profile);
+        let last = self.logic_last_capture();
+        let capture_id = args
+            .get("capture_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| last.as_ref().map(|s| s.capture_id.clone()))
+            .ok_or_else(|| anyhow::anyhow!("No active capture_id to stop"))?;
+        let decode_i2c = args
+            .get("decode_i2c")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let export_raw = args
+            .get("export_raw")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        if let Err(e) = self.logic_client.stop_capture(&capture_id).await {
+            let _ = self.logic_client.close_capture(&capture_id).await;
+            return Err(e);
+        }
+        let _ = self.logic_client.wait_capture(&capture_id, Some(10.0)).await;
+
+        let channels = last
+            .as_ref()
+            .map(|s| s.channels.clone())
+            .unwrap_or_else(|| {
+                defaults
+                    .channels
+                    .iter()
+                    .filter(|c| c.enabled)
+                    .map(|c| c.channel)
+                    .collect()
+            });
+        let sample_rate_hz = last
+            .as_ref()
+            .map(|s| s.sample_rate_hz)
+            .unwrap_or(defaults.sample_rate_hz);
+        let duration_s = last.as_ref().map(|s| s.duration_s).unwrap_or(defaults.duration_s);
+
+        let snap = self
+            .export_and_close_capture(
+                &capture_id,
+                "manual",
+                sample_rate_hz,
+                duration_s,
+                &channels,
+                defaults.scl_channel,
+                defaults.sda_channel,
+                decode_i2c,
+                export_raw,
+                true,
+            )
+            .await?;
+        self.set_logic_last_capture(snap.clone());
+        serde_json::to_value(&snap).map_err(Into::into)
+    }
+
+    pub async fn logic_read_i2c_run(&self, args: &Value) -> Result<Value> {
+        let defaults = resolve_logic_defaults(Some(self.logic_client.url()), &self.profile);
+        let scl = args
+            .get("scl_channel")
+            .and_then(Value::as_u64)
+            .map(|n| n as u8)
+            .unwrap_or(defaults.scl_channel);
+        let sda = args
+            .get("sda_channel")
+            .and_then(Value::as_u64)
+            .map(|n| n as u8)
+            .unwrap_or(defaults.sda_channel);
+        let include_traces = args
+            .get("include_traces")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if let Some(cid) = args.get("capture_id").and_then(Value::as_str) {
+            let channels: Vec<u8> = defaults
+                .channels
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.channel)
+                .collect();
+            let snap = self
+                .export_and_close_capture(
+                    cid,
+                    "existing",
+                    defaults.sample_rate_hz,
+                    defaults.duration_s,
+                    &channels,
+                    scl,
+                    sda,
+                    true,
+                    include_traces,
+                    false,
+                )
+                .await?;
+            self.set_logic_last_capture(snap.clone());
+            return Ok(json!({
+                "capture_id": snap.capture_id,
+                "scl_channel": scl,
+                "sda_channel": sda,
+                "count": snap.i2c_transactions.len(),
+                "transactions": snap.i2c_transactions,
+                "traces": if include_traces { json!(snap.traces) } else { json!([]) },
+            }));
+        }
+
+        let mut cap_args = args.clone();
+        if !cap_args.is_object() {
+            cap_args = json!({});
+        }
+        cap_args["decode_i2c"] = json!(true);
+        cap_args["export_raw"] = json!(include_traces);
+        let snap_val = self.logic_capture_run(&cap_args).await?;
+        let txs = snap_val
+            .get("i2c_transactions")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let count = txs.as_array().map(|a| a.len()).unwrap_or(0);
+        Ok(json!({
+            "capture_id": snap_val["capture_id"],
+            "scl_channel": scl,
+            "sda_channel": sda,
+            "count": count,
+            "transactions": txs,
+            "traces": if include_traces { snap_val["traces"].clone() } else { json!([]) },
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn export_and_close_capture(
+        &self,
+        capture_id: &str,
+        mode: &str,
+        sample_rate_hz: u64,
+        duration_s: f64,
+        channels: &[u8],
+        scl_channel: u8,
+        sda_channel: u8,
+        decode_i2c: bool,
+        export_raw: bool,
+        close_after: bool,
+    ) -> Result<LogicCaptureSnapshot> {
+        let defaults = resolve_logic_defaults(Some(self.logic_client.url()), &self.profile);
+        let labels: Vec<(u8, String)> = defaults
+            .channels
+            .iter()
+            .map(|c| (c.channel, c.label.clone()))
+            .collect();
+
+        let export_dir = make_temp_export_dir("logic_export")?;
+        let mut i2c_transactions = Vec::new();
+        let mut traces = Vec::new();
+
+        if decode_i2c {
+            let ana = self
+                .logic_client
+                .add_analyzer(
+                    capture_id,
+                    "I2C",
+                    Some("AI_HIL_I2C"),
+                    json!({
+                        "SCL": scl_channel,
+                        "SDA": sda_channel,
+                    }),
+                )
+                .await;
+            if let Ok(ana_val) = ana {
+                if let Some(ana_id) = extract_analyzer_id(&ana_val) {
+                    let i2c_csv_path = export_dir.join("i2c_table.csv");
+                    if self
+                        .logic_client
+                        .export_data_table_csv(
+                            capture_id,
+                            i2c_csv_path.to_string_lossy().as_ref(),
+                            &[ana_id.clone()],
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        if let Ok(csv_text) = std::fs::read_to_string(&i2c_csv_path) {
+                            if let Ok(parsed) = parse_i2c_data_table_csv(&csv_text) {
+                                i2c_transactions = parsed;
+                            }
+                        }
+                    }
+                    let _ = self.logic_client.remove_analyzer(capture_id, &ana_id).await;
+                }
+            }
+        }
+
+        if export_raw {
+            let raw_dir = export_dir.join("raw");
+            let _ = std::fs::create_dir_all(&raw_dir);
+            if self
+                .logic_client
+                .export_raw_data_csv(
+                    capture_id,
+                    raw_dir.to_string_lossy().as_ref(),
+                    channels,
+                )
+                .await
+                .is_ok()
+            {
+                if let Some(csv_file) = find_first_csv_in_dir(&raw_dir) {
+                    if let Ok(csv_text) = std::fs::read_to_string(&csv_file) {
+                        if let Ok(parsed) = parse_raw_digital_csv(&csv_text, &labels) {
+                            traces = parsed;
+                        }
+                    }
+                }
+            }
+        }
+
+        if close_after {
+            let _ = self.logic_client.close_capture(capture_id).await;
+        }
+        let _ = std::fs::remove_dir_all(&export_dir);
+
+        Ok(LogicCaptureSnapshot {
+            capture_id: capture_id.to_string(),
+            mode: mode.to_string(),
+            sample_rate_hz,
+            duration_s,
+            channels: channels.to_vec(),
+            traces,
+            i2c_transactions,
+            timestamp_ms: now_ms(),
+            active: false,
+        })
     }
 }
 
 pub async fn run_stdio(profile: BoardProfile, registry: Arc<PluginRegistry>) -> Result<()> {
-    let server = McpServer::new(profile, registry);
+    run_stdio_with_logic_url(profile, registry, None).await
+}
+
+pub async fn run_stdio_with_logic_url(
+    profile: BoardProfile,
+    registry: Arc<PluginRegistry>,
+    logic_url: Option<String>,
+) -> Result<()> {
+    let server = McpServer::with_logic_url(profile, registry, logic_url);
     let stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut lines = stdin.lines();
@@ -689,4 +1192,167 @@ fn resolve_uart_port(args: &Value, profile: &BoardProfile) -> String {
         .and_then(|o| o.config.get("port").and_then(Value::as_str))
         .unwrap_or("COM9")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_logic2_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        reader.read_exact(&mut body_buf).await.unwrap();
+                    }
+                    let req: Value = serde_json::from_slice(&body_buf).unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = req.get("id").cloned();
+
+                    if method == "notifications/initialized" {
+                        let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let rpc_resp = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "Mock Logic 2", "version": "2.4.0" }
+                            }
+                        }),
+                        "tools/call" => {
+                            let tool_name = req["params"]["name"].as_str().unwrap_or("");
+                            let args = &req["params"]["arguments"];
+                            let payload = match tool_name {
+                                "get_devices" => json!({
+                                    "devices": [{ "device_id": "CLONE-24M-8CH", "device_type": "Logic 8", "is_simulation": false }]
+                                }),
+                                "start_capture" => json!({
+                                    "capture_id": "cap_mcp_1",
+                                    "capture_mode": args["capture_mode"]
+                                }),
+                                "wait_capture" | "stop_capture" | "close_capture" | "remove_analyzer" => {
+                                    json!({ "ok": true })
+                                }
+                                "add_analyzer" => json!({ "analyzer_id": "ana_i2c" }),
+                                "export_data_table_csv" => {
+                                    let fp = args["filepath"].as_str().unwrap();
+                                    std::fs::write(
+                                        fp,
+                                        "name,type,start_time,duration,ack,address,read,data\nI2C,start,0.001,0.00001,,,,\nI2C,address,0.00101,0.00002,true,0x48,false,\nI2C,data,0.00103,0.00002,true,,,0xA5\nI2C,stop,0.00105,0.00001,,,,\n",
+                                    ).unwrap();
+                                    json!({ "exported": true })
+                                }
+                                "export_raw_data_csv" => {
+                                    let dir = args["directory"].as_str().unwrap();
+                                    std::fs::create_dir_all(dir).unwrap();
+                                    std::fs::write(
+                                        Path::new(dir).join("digital.csv"),
+                                        "Time [s],Channel 0,Channel 1,Channel 2,Channel 3\n0.0000,1,1,0,1\n0.0001,0,1,1,1\n0.0002,1,0,1,0\n",
+                                    ).unwrap();
+                                    json!({ "exported": true })
+                                }
+                                _ => json!({}),
+                            };
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": payload.to_string() }] }
+                            })
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } }),
+                    };
+
+                    let body = rpc_resp.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-mcp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    fn test_profile() -> BoardProfile {
+        BoardProfile {
+            id: "am62x_sk".to_string(),
+            display_name: "Test AM62x-SK".to_string(),
+            soc: "AM62X".to_string(),
+            probe: None,
+            observers: vec![],
+            reset_chain: vec![],
+            logic: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_logic_tools_work_with_mock_logic2() {
+        let url = spawn_mock_logic2_server().await;
+        let server = McpServer::with_logic_url(test_profile(), Arc::new(PluginRegistry::new()), Some(url));
+
+        let list = server.handle_request("tools/list", &Value::Null, "test").await.unwrap();
+        let names: Vec<&str> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"logic_status"));
+        assert!(names.contains(&"logic_capture"));
+        assert!(names.contains(&"logic_read_i2c"));
+
+        let st = server.logic_status_json().await;
+        assert_eq!(st["connected"], true);
+        assert_eq!(st["devices"][0]["device_id"], "CLONE-24M-8CH");
+
+        let cap = server
+            .logic_capture_run(&json!({ "mode": "timed" }))
+            .await
+            .unwrap();
+        assert_eq!(cap["capture_id"], "cap_mcp_1");
+        assert_eq!(cap["i2c_transactions"].as_array().unwrap().len(), 1);
+        assert_eq!(cap["i2c_transactions"][0]["address"], "0x48");
+        assert!(!cap["traces"].as_array().unwrap().is_empty());
+
+        let i2c = server
+            .logic_read_i2c_run(&json!({ "mode": "digital_trigger", "trigger_channel": 0, "trigger_edge": "falling" }))
+            .await
+            .unwrap();
+        assert_eq!(i2c["count"], 1);
+        assert_eq!(i2c["transactions"][0]["data_hex"][0], "0xA5");
+    }
 }
