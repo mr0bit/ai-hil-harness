@@ -186,6 +186,19 @@ pub struct LogicCaptureSnapshot {
     pub active: bool,
 }
 
+pub trait UartBridge: Send + Sync {
+    /// Returns true if the Studio GUI currently holds an open serial reader on `port`.
+    fn is_attached(&self, port: &str) -> bool;
+    /// Current stream sequence number for `port` (used as baseline before reading).
+    fn current_seq(&self, port: &str) -> Option<u64>;
+    /// Returns all bytes appended to `port`'s stream with `seq > since_seq`.
+    fn read_since(&self, port: &str, since_seq: u64) -> Vec<u8>;
+    /// Writes raw bytes to an already-attached `port` without reopening the OS handle.
+    fn write_raw(&self, port: &str, bytes: &[u8]) -> Result<()>;
+    /// Publishes external (non-attached) TX/RX bytes into the shared stream & WebSocket broadcast.
+    fn publish_traffic(&self, port: &str, direction: &str, data: &[u8]);
+}
+
 pub struct McpServer {
     pub profile: BoardProfile,
     pub registry: Arc<PluginRegistry>,
@@ -195,6 +208,7 @@ pub struct McpServer {
     uart_events: Mutex<VecDeque<UartTrafficEntry>>,
     logic_last_capture: Mutex<Option<LogicCaptureSnapshot>>,
     dfu_boot: Mutex<DfuBootStatus>,
+    uart_bridge: Mutex<Option<Arc<dyn UartBridge>>>,
     next_id: Mutex<u64>,
 }
 
@@ -239,8 +253,19 @@ impl McpServer {
             uart_events: Mutex::new(VecDeque::with_capacity(MAX_UART_EVENTS)),
             logic_last_capture: Mutex::new(None),
             dfu_boot: Mutex::new(DfuBootStatus::default()),
+            uart_bridge: Mutex::new(None),
             next_id: Mutex::new(1),
         }
+    }
+
+    pub fn set_uart_bridge(&self, bridge: Arc<dyn UartBridge>) {
+        if let Ok(mut guard) = self.uart_bridge.lock() {
+            *guard = Some(bridge);
+        }
+    }
+
+    fn uart_bridge(&self) -> Option<Arc<dyn UartBridge>> {
+        self.uart_bridge.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn dfu_boot_status(&self) -> DfuBootStatus {
@@ -680,26 +705,37 @@ impl McpServer {
                 let port_for_log = port_name.clone();
                 let baud = args.get("baud_rate").and_then(Value::as_u64).unwrap_or(115200) as u32;
                 let duration_ms = args.get("duration_ms").and_then(Value::as_u64).unwrap_or(1500);
-                let captured = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    let mut port = serialport::new(&port_name, baud)
-                        .timeout(Duration::from_millis(100))
-                        .open()?;
-                    let _ = port.write_data_terminal_ready(true);
-                    let _ = port.write_request_to_send(true);
-                    let mut out = Vec::new();
-                    let mut buf = [0u8; 256];
-                    let deadline = Instant::now() + Duration::from_millis(duration_ms);
-                    while Instant::now() < deadline {
-                        match port.read(&mut buf) {
-                            Ok(0) => {}
-                            Ok(n) => out.extend_from_slice(&buf[..n]),
-                            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                            Err(e) => return Err(e.into()),
+                let bridge = self.uart_bridge();
+                let captured = if let Some(b) = bridge.as_ref().filter(|b| b.is_attached(&port_name)) {
+                    let baseline = b.current_seq(&port_name).unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+                    b.read_since(&port_name, baseline)
+                } else {
+                    let captured = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let mut port = serialport::new(&port_name, baud)
+                            .timeout(Duration::from_millis(100))
+                            .open()?;
+                        let _ = port.write_data_terminal_ready(true);
+                        let _ = port.write_request_to_send(true);
+                        let mut out = Vec::new();
+                        let mut buf = [0u8; 256];
+                        let deadline = Instant::now() + Duration::from_millis(duration_ms);
+                        while Instant::now() < deadline {
+                            match port.read(&mut buf) {
+                                Ok(0) => {}
+                                Ok(n) => out.extend_from_slice(&buf[..n]),
+                                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                                Err(e) => return Err(e.into()),
+                            }
                         }
+                        Ok(out)
+                    })
+                    .await??;
+                    if let Some(b) = bridge.as_ref() {
+                        b.publish_traffic(&port_for_log, "RX", &captured);
                     }
-                    Ok(out)
-                })
-                .await??;
+                    captured
+                };
                 self.record_uart(&port_for_log, "RX", &captured);
                 let val = json!({
                     "port": port_for_log,
@@ -727,29 +763,44 @@ impl McpServer {
                 }
                 self.record_uart(&port_for_log, "TX", &tx_bytes);
 
-                let tx_send = tx_bytes.clone();
-                let captured = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    let mut port = serialport::new(&port_name, baud)
-                        .timeout(Duration::from_millis(100))
-                        .open()?;
-                    let _ = port.write_data_terminal_ready(true);
-                    let _ = port.write_request_to_send(true);
-                    port.write_all(&tx_send)?;
-                    port.flush()?;
-                    let mut out = Vec::new();
-                    let mut buf = [0u8; 256];
-                    let deadline = Instant::now() + Duration::from_millis(read_ms);
-                    while Instant::now() < deadline {
-                        match port.read(&mut buf) {
-                            Ok(0) => {}
-                            Ok(n) => out.extend_from_slice(&buf[..n]),
-                            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                            Err(e) => return Err(e.into()),
-                        }
+                let bridge = self.uart_bridge();
+                let captured = if let Some(b) = bridge.as_ref().filter(|b| b.is_attached(&port_name)) {
+                    let baseline = b.current_seq(&port_name).unwrap_or(0);
+                    b.write_raw(&port_name, &tx_bytes)?;
+                    tokio::time::sleep(Duration::from_millis(read_ms)).await;
+                    b.read_since(&port_name, baseline)
+                } else {
+                    if let Some(b) = bridge.as_ref() {
+                        b.publish_traffic(&port_for_log, "TX", &tx_bytes);
                     }
-                    Ok(out)
-                })
-                .await??;
+                    let tx_send = tx_bytes.clone();
+                    let captured = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let mut port = serialport::new(&port_name, baud)
+                            .timeout(Duration::from_millis(100))
+                            .open()?;
+                        let _ = port.write_data_terminal_ready(true);
+                        let _ = port.write_request_to_send(true);
+                        port.write_all(&tx_send)?;
+                        port.flush()?;
+                        let mut out = Vec::new();
+                        let mut buf = [0u8; 256];
+                        let deadline = Instant::now() + Duration::from_millis(read_ms);
+                        while Instant::now() < deadline {
+                            match port.read(&mut buf) {
+                                Ok(0) => {}
+                                Ok(n) => out.extend_from_slice(&buf[..n]),
+                                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .await??;
+                    if let Some(b) = bridge.as_ref() {
+                        b.publish_traffic(&port_for_log, "RX", &captured);
+                    }
+                    captured
+                };
                 self.record_uart(&port_for_log, "RX", &captured);
 
                 let val = json!({
@@ -937,14 +988,23 @@ impl McpServer {
                 image_directory: Some(dir_str.to_string()),
                 uart_port: Some(uart_port.clone()),
                 prompt_verified: false,
-                elapsed_ms: None,
+                elapsed_ms: Some(0),
+                reset_mode: Some(reset_mode.unwrap_or("none").to_string()),
+                source: Some("mcp".to_string()),
             };
         }
 
         let started = Instant::now();
+        let bridge = self.uart_bridge();
+        let attached_baseline = bridge
+            .as_ref()
+            .filter(|b| b.is_attached(&uart_port))
+            .and_then(|b| b.current_seq(&uart_port));
+
         if let Some(mode) = reset_mode {
             self.update_dfu_boot_status(|st| {
                 st.message = format!("Resetting target via Firmata ({mode})");
+                st.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             });
             let rm = match mode {
                 "cold" => ResetMode::Cold,
@@ -975,6 +1035,7 @@ impl McpServer {
                 st.stage = s1;
                 st.stage_name = usb_dfu::stage_name_for(s1).to_string();
                 st.message = message;
+                st.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             });
         })
         .await;
@@ -996,43 +1057,72 @@ impl McpServer {
         if verify_prompt {
             self.update_dfu_boot_status(|st| {
                 st.message = format!("Transfers complete. Waiting for the U-Boot prompt on {uart_port}");
+                st.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             });
-            let port_for_task = uart_port.clone();
-            let timeout_dur = Duration::from_secs(prompt_timeout_s);
-            let wait_res = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<u8>)> {
-                let mut port = serialport::new(&port_for_task, baud_rate)
-                    .timeout(Duration::from_millis(100))
-                    .open()?;
-                let _ = port.write_data_terminal_ready(true);
-                let _ = port.write_request_to_send(true);
-                let mut out = Vec::new();
-                let mut buf = [0u8; 256];
+            let wait_res = if let (Some(b), Some(baseline)) = (bridge.as_ref().filter(|b| b.is_attached(&uart_port)), attached_baseline) {
+                let deadline = Instant::now() + Duration::from_secs(prompt_timeout_s);
                 let mut interrupted = false;
-                let deadline = Instant::now() + timeout_dur;
+                let mut found = false;
+                let mut out_bytes = Vec::new();
                 while Instant::now() < deadline {
-                    match port.read(&mut buf) {
-                        Ok(0) => {}
-                        Ok(n) => {
-                            out.extend_from_slice(&buf[..n]);
-                            let text = String::from_utf8_lossy(&out);
-                            if text.lines().any(|line| line.trim_start().starts_with("=>")) {
-                                return Ok((true, out));
-                            }
-                            if !interrupted
-                                && (text.contains("Hit any key") || text.contains("stop autoboot"))
-                            {
-                                let _ = port.write_all(b" ");
-                                let _ = port.flush();
-                                interrupted = true;
-                            }
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                        Err(e) => return Err(e.into()),
+                    out_bytes = b.read_since(&uart_port, baseline);
+                    let text = String::from_utf8_lossy(&out_bytes);
+                    if text.lines().any(|line| line.trim_start().starts_with("=>")) {
+                        found = true;
+                        break;
                     }
+                    if !interrupted && (text.contains("Hit any key") || text.contains("stop autoboot")) {
+                        let _ = b.write_raw(&uart_port, b" ");
+                        interrupted = true;
+                    }
+                    self.update_dfu_boot_status(|st| {
+                        st.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                    });
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                Ok((false, out))
-            })
-            .await?;
+                Ok((found, out_bytes))
+            } else {
+                let port_for_task = uart_port.clone();
+                let timeout_dur = Duration::from_secs(prompt_timeout_s);
+                let res = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<u8>)> {
+                    let mut port = serialport::new(&port_for_task, baud_rate)
+                        .timeout(Duration::from_millis(100))
+                        .open()?;
+                    let _ = port.write_data_terminal_ready(true);
+                    let _ = port.write_request_to_send(true);
+                    let mut out = Vec::new();
+                    let mut buf = [0u8; 256];
+                    let mut interrupted = false;
+                    let deadline = Instant::now() + timeout_dur;
+                    while Instant::now() < deadline {
+                        match port.read(&mut buf) {
+                            Ok(0) => {}
+                            Ok(n) => {
+                                out.extend_from_slice(&buf[..n]);
+                                let text = String::from_utf8_lossy(&out);
+                                if text.lines().any(|line| line.trim_start().starts_with("=>")) {
+                                    return Ok((true, out));
+                                }
+                                if !interrupted
+                                    && (text.contains("Hit any key") || text.contains("stop autoboot"))
+                                {
+                                    let _ = port.write_all(b" ");
+                                    let _ = port.flush();
+                                    interrupted = true;
+                                }
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    Ok((false, out))
+                })
+                .await?;
+                if let (Ok((_, ref bytes)), Some(b)) = (&res, bridge.as_ref()) {
+                    b.publish_traffic(&uart_port, "RX", bytes);
+                }
+                res
+            };
 
             match wait_res {
                 Ok((found, bytes)) => {

@@ -78,3 +78,20 @@ texas-instruments/
 - `dfu-util.exe`: `texas-instruments\tools\` (recursive) → `PATH`
 - `fastboot.exe`: `texas-instruments\tools\` (recursive) → `PATH`
 - `ai-hil.exe`: `target\release\ai-hil.exe` → `target\debug\ai-hil.exe` → `texas-instruments\tools\` (recursive) → `PATH`
+
+## Verified 3-Stage RAM-Only USB DFU Boot (`boot_usb_dfu`)
+
+Before touching eMMC, verify the board end-to-end by booting `tiboot3.bin` → `tispl.bin` → `u-boot.img` into DDR4 RAM via Studio UI (**Boot Studio → Send U-Boot RAM Firmware**) or `POST /mcp` (`boot_usb_dfu`):
+
+1. Reset target via Firmata open-drain (`COM8` on SK-AM62/AM62x-LP bench, cold `D3` PORz or `auto`).
+2. Transfer `tiboot3.bin` (`bootloader`) → `tispl.bin` (`tispl.bin`) → `u-boot.img` (`u-boot.img`) over USB DFU (`~9.2 s` total).
+3. Wait for the `=>` prompt on the `main` UART (`COM4` on this bench); interrupts autoboot automatically if needed.
+4. Verify interactive U-Boot + DDR4 memory over `write_uart`:
+   ```text
+   help
+   bdinfo
+   mw.l 0x82000000 0xDEADBEEF 4
+   md.l 0x82000000 4
+   mw.l 0x82000010 0xDEADBEEF 4
+   cmp.l 0x82000000 0x82000010 4
+   ```

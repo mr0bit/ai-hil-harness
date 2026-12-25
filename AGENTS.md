@@ -81,3 +81,8 @@ Board-config-driven Windows PowerShell scripts under `texas-instruments\` handle
 - **Boot `sbl_mmc` over DFU:** `.\texas-instruments\scripts\boot_dfu_sbl_mmc.ps1 -Board am62x-lp-evm -Interfaces interfaces.json` (supports `-DryRun`, `-SkipReset`, `-Profile`).
 
 See `texas-instruments\README.md` for full setup and board-extension instructions.
+
+## Studio UI & Unified MCP/GUI State
+
+- **Design system (mandatory):** Read `DESIGN_SYSTEM.md` before modifying any UI. Reference mockup lives untouched in `design/studio-mockup/`; production frontend lives in `studio-ui/` and builds into `studio-ui/dist/` (embedded via `include_str!` in `crates/hil-cli/src/server.rs`).
+- **Unified DFU & UART:** `AppState` implements `hil_mcp::UartBridge` over persistent `uart_streams` + `/ws/uart` broadcast channels so MCP `read_uart`, `write_uart`, and `boot_usb_dfu` share live output with the GUI whether the COM port is Attached or in Observer mode. Both GUI and MCP update the same `DfuBootStatus` (`active`, `stage`, `stage_name`, `elapsed_ms`, `reset_mode`, `source`, `prompt_verified`).
