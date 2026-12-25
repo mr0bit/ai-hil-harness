@@ -5,9 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+#[path = "usb_dfu.rs"]
+mod usb_dfu;
+
 use anyhow::Result;
 use hil_core::{PluginRegistry, ResetOrchestrator};
 use hil_mcp::{find_uart_busy_processes, force_kill_pid, BusyProcessInfo, McpServer};
+use hil_plugins::reset::firmata;
+use hil_proto::{BoardProfile, ResetKind, UartConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -206,6 +211,144 @@ impl Default for CoreStates {
     }
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct ResolvedInterfaces {
+    reset_port: Option<String>,
+    uarts: Vec<UartConfig>,
+}
+
+fn default_am62x_uarts() -> Vec<UartConfig> {
+    vec![
+        UartConfig {
+            port: "COM9".to_string(),
+            label: "Main UART0 (RBL/SBL)".to_string(),
+            role: Some("main".to_string()),
+            baud_rate: default_baud(),
+            auto_attach: false,
+        },
+        UartConfig {
+            port: "COM10".to_string(),
+            label: "WKUP UART0".to_string(),
+            role: Some("wkup".to_string()),
+            baud_rate: default_baud(),
+            auto_attach: false,
+        },
+        UartConfig {
+            port: "COM11".to_string(),
+            label: "MCU UART0".to_string(),
+            role: Some("mcu".to_string()),
+            baud_rate: default_baud(),
+            auto_attach: false,
+        },
+        UartConfig {
+            port: "COM12".to_string(),
+            label: "M4F / Main1".to_string(),
+            role: Some("m4f".to_string()),
+            baud_rate: default_baud(),
+            auto_attach: false,
+        },
+    ]
+}
+
+fn resolve_uarts(profile: &BoardProfile) -> Vec<UartConfig> {
+    if !profile.uarts.is_empty() {
+        profile.uarts.clone()
+    } else {
+        default_am62x_uarts()
+    }
+}
+
+fn resolve_reset_port(profile: &BoardProfile) -> Option<String> {
+    profile
+        .reset_chain
+        .iter()
+        .find(|s| s.plugin == "firmata" && s.enabled)
+        .or_else(|| profile.reset_chain.iter().find(|s| s.plugin == "firmata"))
+        .and_then(|s| s.config.get("port").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn resolve_firmata_preconnect(profile: &BoardProfile) -> Option<(String, u32, Vec<u8>)> {
+    let mut port: Option<String> = None;
+    let mut baud = 57_600u32;
+    let mut pins = vec![2u8, 3u8];
+    for step in profile
+        .reset_chain
+        .iter()
+        .filter(|s| s.plugin == "firmata" && s.enabled)
+    {
+        let keep_open = step
+            .config
+            .get("keep_open")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !keep_open {
+            continue;
+        }
+        let step_port = step
+            .config
+            .get("port")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())?;
+        if port.is_none() {
+            port = Some(step_port.to_string());
+            if let Some(b) = step.config.get("baud_rate").and_then(Value::as_u64) {
+                baud = b as u32;
+            }
+        }
+        if let Some(pin) = step.config.get("pin").and_then(Value::as_u64) {
+            let p = pin as u8;
+            if !pins.contains(&p) {
+                pins.push(p);
+            }
+        }
+    }
+    port.map(|p| (p, baud, pins))
+}
+
+fn resolve_uart_by_role<'a>(uarts: &'a [UartConfig], role: &str) -> Option<&'a UartConfig> {
+    uarts
+        .iter()
+        .find(|u| u.role.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(role)))
+}
+
+fn resolve_main_uart(uarts: &[UartConfig]) -> Option<&UartConfig> {
+    resolve_uart_by_role(uarts, "main").or_else(|| uarts.first())
+}
+
+fn resolve_boot_uart_port(uarts: &[UartConfig]) -> String {
+    resolve_main_uart(uarts)
+        .map(|u| u.port.clone())
+        .unwrap_or_default()
+}
+
+fn resolve_verify_uarts(uarts: &[UartConfig]) -> Vec<&UartConfig> {
+    uarts
+        .iter()
+        .filter(|u| {
+            u.role.as_deref().is_some_and(|r| {
+                r.eq_ignore_ascii_case("wkup") || r.eq_ignore_ascii_case("mcu")
+            })
+        })
+        .collect()
+}
+
+fn resolve_baud_for_port(uarts: &[UartConfig], port: &str) -> u32 {
+    uarts
+        .iter()
+        .find(|u| u.port.eq_ignore_ascii_case(port))
+        .map(|u| u.baud_rate)
+        .unwrap_or_else(default_baud)
+}
+
+fn resolve_interfaces(profile: &BoardProfile) -> ResolvedInterfaces {
+    ResolvedInterfaces {
+        reset_port: resolve_reset_port(profile),
+        uarts: resolve_uarts(profile),
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct BootPipelineState {
     active: bool,
@@ -218,9 +361,7 @@ struct BootPipelineState {
     error: Option<String>,
     steps: Vec<BootStepStatus>,
     #[serde(skip)]
-    com10_baseline: usize,
-    #[serde(skip)]
-    com11_baseline: usize,
+    verify_baselines: HashMap<String, usize>,
     #[serde(skip)]
     app_load_success: bool,
 }
@@ -236,15 +377,18 @@ impl Default for BootPipelineState {
             last_reset_id: 0,
             last_reset_mode: None,
             error: None,
-            steps: default_boot_steps(),
-            com10_baseline: 0,
-            com11_baseline: 0,
+            steps: initial_boot_steps(None),
+            verify_baselines: HashMap::new(),
             app_load_success: false,
         }
     }
 }
 
-fn default_boot_steps() -> Vec<BootStepStatus> {
+fn initial_boot_steps(main_port: Option<&str>) -> Vec<BootStepStatus> {
+    let rbl_label = match main_port.filter(|p| !p.trim().is_empty()) {
+        Some(port) => format!("RBL Ready ({})", port),
+        None => "RBL Ready".to_string(),
+    };
     vec![
         BootStepStatus {
             id: "reset".to_string(),
@@ -254,7 +398,7 @@ fn default_boot_steps() -> Vec<BootStepStatus> {
         },
         BootStepStatus {
             id: "rbl".to_string(),
-            label: "RBL Ready (COM9)".to_string(),
+            label: rbl_label,
             status: "idle".to_string(),
             detail: None,
         },
@@ -310,13 +454,120 @@ struct AppState {
     logic_busy: Mutex<()>,
     attached_uarts: StdMutex<HashMap<String, AttachedUart>>,
     boot_pipeline: StdMutex<BootPipelineState>,
+    dfu_boot: StdMutex<DfuBootStatus>,
     auto_burst: StdMutex<AutoBurstState>,
+}
+
+#[derive(Default, Serialize)]
+struct DfuBootStatus {
+    active: bool,
+    stage: usize,
+    message: String,
+    failed: bool,
+}
+
+#[derive(Deserialize)]
+struct DfuBootRequest {
+    image_directory: PathBuf,
+}
+
+async fn run_dfu_boot(state: Arc<AppState>, request: DfuBootRequest) {
+    let _hardware = state.busy.lock().await;
+    let uarts = resolve_uarts(&state.mcp.profile);
+    let uart = resolve_main_uart(&uarts);
+    let baseline = uart.and_then(|uart| {
+        state.attach_uart(&uart.port, uart.baud_rate).ok()?;
+        state.attached_streams_snapshot().get(&uart.port).map(|snapshot| snapshot.seq)
+    });
+
+    let reset_mode = {
+        let has_cold = state
+            .mcp
+            .profile
+            .reset_chain
+            .iter()
+            .any(|s| s.plugin == "firmata" && s.enabled && s.kind == ResetKind::Cold);
+        let has_warm = state
+            .mcp
+            .profile
+            .reset_chain
+            .iter()
+            .any(|s| s.plugin == "firmata" && s.enabled && s.kind == ResetKind::Warm);
+        if has_cold {
+            Some("cold")
+        } else if has_warm {
+            Some("warm")
+        } else {
+            None
+        }
+    };
+
+    if let Some(mode) = reset_mode {
+        if let Ok(mut status) = state.dfu_boot.lock() {
+            status.message = format!("Resetting target via Firmata ({mode})");
+        }
+        if let Err(error) = state
+            .mcp
+            .invoke_tool_logged("gui", "reset_target", &serde_json::json!({ "mode": mode }))
+            .await
+        {
+            if let Ok(mut status) = state.dfu_boot.lock() {
+                status.active = false;
+                status.failed = true;
+                status.message = format!("Firmata {mode} reset failed: {error:#}");
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+
+    let transfers = usb_dfu::boot(&request.image_directory, |stage, message| {
+        if let Ok(mut status) = state.dfu_boot.lock() {
+            status.stage = stage + 1;
+            status.message = message;
+        }
+    }).await;
+
+    let result = match (transfers, uart, baseline) {
+        (Err(error), _, _) => Err(error),
+        (Ok(()), Some(uart), Some(baseline)) => {
+            if let Ok(mut status) = state.dfu_boot.lock() {
+                status.message = format!("Transfers complete. Waiting for the U-Boot prompt on {}", uart.port);
+            }
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut interrupted = false;
+            loop {
+                let snapshots = state.attached_streams_snapshot();
+                if let Some(snapshot) = snapshots.get(&uart.port) {
+                    let fresh: String = snapshot.chunks.iter()
+                        .filter(|chunk| chunk.seq > baseline)
+                        .map(|chunk| chunk.text.as_str()).collect();
+                    if fresh.lines().any(|line| line.trim_start().starts_with("=>")) {
+                        break Ok(format!("U-Boot prompt verified on {}", uart.port));
+                    }
+                    if !interrupted && (fresh.contains("Hit any key") || fresh.contains("stop autoboot")) {
+                        interrupted = state.tx_uart(&uart.port, " ", "", true).is_ok();
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break Err(anyhow::anyhow!("All three DFU transfers completed, but no U-Boot prompt appeared on {}. Check the main UART log and board boot output", uart.port));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        (Ok(()), _, _) => Err(anyhow::anyhow!("All three DFU transfers completed. Attach the main UART to verify the U-Boot prompt")),
+    };
+    if let Ok(mut status) = state.dfu_boot.lock() {
+        status.active = false;
+        status.failed = result.is_err();
+        status.message = result.unwrap_or_else(|error| format!("{error:#}"));
+    }
 }
 
 #[derive(Deserialize)]
 struct BootReq {
-    #[serde(default = "default_boot_port")]
-    port: String,
+    #[serde(default)]
+    port: Option<String>,
     #[serde(default = "default_boot_config")]
     config: String,
     #[serde(default = "default_boot_script")]
@@ -326,15 +577,11 @@ struct BootReq {
 impl Default for BootReq {
     fn default() -> Self {
         Self {
-            port: default_boot_port(),
+            port: None,
             config: default_boot_config(),
             script: default_boot_script(),
         }
     }
-}
-
-fn default_boot_port() -> String {
-    "COM9".to_string()
 }
 
 fn default_boot_config() -> String {
@@ -352,11 +599,12 @@ struct GuiToolReq {
     arguments: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct PortReq {
-    port: String,
-    #[serde(default = "default_baud")]
-    baud_rate: u32,
+    #[serde(default)]
+    port: Option<String>,
+    #[serde(default)]
+    baud_rate: Option<u32>,
 }
 
 fn default_baud() -> u32 {
@@ -389,8 +637,8 @@ struct ForceKillReq {
     pid: Option<u32>,
     #[serde(default)]
     reattach: bool,
-    #[serde(default = "default_baud")]
-    baud_rate: u32,
+    #[serde(default)]
+    baud_rate: Option<u32>,
 }
 
 fn is_port_busy_error(msg: &str) -> bool {
@@ -570,6 +818,11 @@ impl AppState {
     fn sync_boot_pipeline_passive(&self) -> BootPipelineState {
         let tool_logs = self.mcp.tool_logs();
         let attached = self.attached_snapshot();
+        let uarts = resolve_uarts(&self.mcp.profile);
+        let verify_ports: Vec<String> = resolve_verify_uarts(&uarts)
+            .into_iter()
+            .map(|u| u.port.clone())
+            .collect();
 
         let Ok(mut bp) = self.boot_pipeline.lock() else {
             return BootPipelineState::default();
@@ -588,8 +841,11 @@ impl AppState {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or_else(|| Some("warm".to_string()));
-                bp.com10_baseline = attached.get("COM10").map(|v| v.len()).unwrap_or(0);
-                bp.com11_baseline = attached.get("COM11").map(|v| v.len()).unwrap_or(0);
+                bp.verify_baselines.clear();
+                for port in &verify_ports {
+                    let len = attached.get(port).map(|v| v.len()).unwrap_or(0);
+                    bp.verify_baselines.insert(port.clone(), len);
+                }
                 if !bp.active {
                     bp.error = None;
                     bp.app_load_success = false;
@@ -615,17 +871,6 @@ impl AppState {
             }
         }
 
-        let com10_lines = attached.get("COM10").map(Vec::as_slice).unwrap_or(&[]);
-        let com11_lines = attached.get("COM11").map(Vec::as_slice).unwrap_or(&[]);
-        if com10_lines.len() < bp.com10_baseline {
-            bp.com10_baseline = 0;
-        }
-        if com11_lines.len() < bp.com11_baseline {
-            bp.com11_baseline = 0;
-        }
-        let new_com10 = &com10_lines[bp.com10_baseline..];
-        let new_com11 = &com11_lines[bp.com11_baseline..];
-
         let has_verified_line = |lines: &[String]| {
             lines.iter().any(|l| {
                 l.contains("Hello World!")
@@ -636,7 +881,19 @@ impl AppState {
             })
         };
 
-        if has_verified_line(new_com10) || has_verified_line(new_com11) {
+        let mut verified = false;
+        for port in &verify_ports {
+            let lines = attached.get(port).map(Vec::as_slice).unwrap_or(&[]);
+            let baseline = bp.verify_baselines.entry(port.clone()).or_insert(0);
+            if lines.len() < *baseline {
+                *baseline = 0;
+            }
+            if has_verified_line(&lines[*baseline..]) {
+                verified = true;
+            }
+        }
+
+        if verified {
             bp.core_states.rbl = "running".to_string();
             bp.core_states.r5f = "running".to_string();
             bp.core_states.m4f = "running".to_string();
@@ -862,15 +1119,26 @@ async fn read_boot_stream<R: AsyncRead + Unpin>(mut reader: R, state: Arc<AppSta
 }
 
 async fn run_boot_pipeline(state: Arc<AppState>, req: BootReq) {
-    state.yield_uart(&req.port);
-    let _ = state.attach_uart("COM10", 115_200);
-    let _ = state.attach_uart("COM11", 115_200);
+    let uarts = resolve_uarts(&state.mcp.profile);
+    let boot_port = req
+        .port
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| resolve_boot_uart_port(&uarts));
+    let verify_uarts = resolve_verify_uarts(&uarts);
+
+    state.yield_uart(&boot_port);
+    for u in &verify_uarts {
+        let _ = state.attach_uart(&u.port, u.baud_rate);
+    }
 
     {
         let attached = state.attached_snapshot();
         if let Ok(mut bp) = state.boot_pipeline.lock() {
-            bp.com10_baseline = attached.get("COM10").map(|v| v.len()).unwrap_or(0);
-            bp.com11_baseline = attached.get("COM11").map(|v| v.len()).unwrap_or(0);
+            bp.verify_baselines.clear();
+            for u in &verify_uarts {
+                let len = attached.get(&u.port).map(|v| v.len()).unwrap_or(0);
+                bp.verify_baselines.insert(u.port.clone(), len);
+            }
         }
     }
 
@@ -919,7 +1187,7 @@ async fn run_boot_pipeline(state: Arc<AppState>, req: BootReq) {
             "-File",
             &req.script,
             "-Port",
-            &req.port,
+            &boot_port,
             "-Config",
             &req.config,
         ])
@@ -1036,6 +1304,21 @@ pub async fn run_server_with_logic_url(
     logic_url: Option<String>,
 ) -> Result<()> {
     let profile = ResetOrchestrator::load_board_profile(&profile_path)?;
+    run_server_with_profile(profile, bind_addr, registry, logic_url).await
+}
+
+pub async fn run_server_with_profile(
+    profile: BoardProfile,
+    bind_addr: String,
+    registry: Arc<PluginRegistry>,
+    logic_url: Option<String>,
+) -> Result<()> {
+    let uarts = resolve_uarts(&profile);
+    let main_port = resolve_main_uart(&uarts).map(|u| u.port.clone());
+    let initial_bp = BootPipelineState {
+        steps: initial_boot_steps(main_port.as_deref()),
+        ..Default::default()
+    };
     let mcp = Arc::new(McpServer::with_logic_url(profile, registry, logic_url));
 
     let state = Arc::new(AppState {
@@ -1044,13 +1327,30 @@ pub async fn run_server_with_logic_url(
         busy: Mutex::new(()),
         logic_busy: Mutex::new(()),
         attached_uarts: StdMutex::new(HashMap::new()),
-        boot_pipeline: StdMutex::new(BootPipelineState::default()),
+        boot_pipeline: StdMutex::new(initial_bp),
+        dfu_boot: StdMutex::new(DfuBootStatus::default()),
         auto_burst: StdMutex::new(AutoBurstState::default()),
     });
 
     let listener = TcpListener::bind(&bind_addr).await?;
     println!("ai-hil Studio + MCP server listening on http://{}", bind_addr);
     println!("MCP HTTP endpoint: http://{}/mcp", bind_addr);
+
+    if let Some((port, baud, pins)) = resolve_firmata_preconnect(&state.mcp.profile) {
+        let port_for_log = port.clone();
+        tokio::task::spawn_blocking(move || {
+            match firmata::ensure_connected(&port, baud, &pins) {
+                Ok(()) => eprintln!(
+                    "Firmata reset port {} connected (pins {:?} released to INPUT)",
+                    port_for_log, pins
+                ),
+                Err(err) => eprintln!(
+                    "Firmata preconnect on {} skipped: {}",
+                    port_for_log, err
+                ),
+            }
+        });
+    }
 
     loop {
         let (stream, _) = listener.accept().await?;
@@ -1156,8 +1456,10 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 .await
                 .unwrap_or_default();
             let boot_pipeline = state.sync_boot_pipeline_passive();
+            let interfaces = resolve_interfaces(&state.mcp.profile);
             let json = serde_json::json!({
                 "board": state.mcp.profile,
+                "interfaces": interfaces,
                 "mcp_endpoint": format!("http://{}/mcp", state.bind_addr),
                 "ports": ports,
                 "tools": tools.get("tools").cloned().unwrap_or(Value::Array(vec![])),
@@ -1166,8 +1468,37 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 "attached_uarts": state.attached_snapshot(),
                 "uart_streams": state.attached_streams_snapshot(),
                 "boot_pipeline": boot_pipeline,
+                "dfu_boot": *state.dfu_boot.lock().unwrap(),
             });
             ("200 OK", "application/json", json.to_string())
+        }
+        ("POST", "/api/boot/usb-dfu") => {
+            let request: DfuBootRequest = match serde_json::from_str::<DfuBootRequest>(&body) {
+                Ok(request) if request.image_directory.is_absolute() => request,
+                _ => return write_http(
+                    &mut stream, "400 Bad Request", "application/json",
+                    r#"{"error":"Enter an absolute Windows path to the AM62x-LP GP DFU firmware folder"}"#,
+                ).await,
+            };
+            let started = {
+                let uart_boot = state.boot_pipeline.lock().unwrap();
+                let mut dfu_boot = state.dfu_boot.lock().unwrap();
+                if uart_boot.active || dfu_boot.active {
+                    false
+                } else {
+                    *dfu_boot = DfuBootStatus {
+                        active: true, message: "Checking firmware files".to_string(),
+                        ..Default::default()
+                    };
+                    true
+                }
+            };
+            if started {
+                tokio::spawn(run_dfu_boot(state.clone(), request));
+                ("202 Accepted", "application/json", r#"{"ok":true}"#.to_string())
+            } else {
+                ("409 Conflict", "application/json", r#"{"error":"A boot operation is already running"}"#.to_string())
+            }
         }
         ("POST", "/api/boot") => {
             let req: BootReq = if body.trim().is_empty() {
@@ -1175,6 +1506,13 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             } else {
                 serde_json::from_str(&body).unwrap_or_default()
             };
+            let uarts = resolve_uarts(&state.mcp.profile);
+            let main_port = req
+                .port
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| resolve_boot_uart_port(&uarts));
             let already_active = {
                 let Ok(mut bp) = state.boot_pipeline.lock() else {
                     return write_http(
@@ -1185,7 +1523,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     )
                     .await;
                 };
-                if bp.active {
+                if bp.active || state.dfu_boot.lock().unwrap().active {
                     true
                 } else {
                     *bp = BootPipelineState {
@@ -1197,9 +1535,8 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                         last_reset_id: bp.last_reset_id,
                         last_reset_mode: bp.last_reset_mode.clone(),
                         error: None,
-                        steps: default_boot_steps(),
-                        com10_baseline: bp.com10_baseline,
-                        com11_baseline: bp.com11_baseline,
+                        steps: initial_boot_steps(Some(main_port.as_str())),
+                        verify_baselines: bp.verify_baselines.clone(),
                         app_load_success: false,
                     };
                     bp.steps[0].status = "active".to_string();
@@ -1222,11 +1559,20 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             }
         }
         ("POST", "/api/uart/attach") => {
-            let req: PortReq = serde_json::from_str(&body).unwrap_or(PortReq {
-                port: "COM9".to_string(),
-                baud_rate: 115200,
-            });
-            match state.attach_uart(&req.port, req.baud_rate) {
+            let req: PortReq = if body.trim().is_empty() {
+                PortReq::default()
+            } else {
+                serde_json::from_str(&body).unwrap_or_default()
+            };
+            let uarts = resolve_uarts(&state.mcp.profile);
+            let port = req
+                .port
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| resolve_boot_uart_port(&uarts));
+            let baud_rate = req
+                .baud_rate
+                .unwrap_or_else(|| resolve_baud_for_port(&uarts, &port));
+            match state.attach_uart(&port, baud_rate) {
                 Ok(()) => ("200 OK", "application/json", r#"{"ok":true}"#.to_string()),
                 Err(e) => {
                     let msg = e.to_string();
@@ -1303,7 +1649,11 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             let mut attach_err: Option<String> = None;
             if req.reattach {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                if let Err(e) = state.attach_uart(&req.port, req.baud_rate) {
+                let uarts = resolve_uarts(&state.mcp.profile);
+                let baud_rate = req
+                    .baud_rate
+                    .unwrap_or_else(|| resolve_baud_for_port(&uarts, &req.port));
+                if let Err(e) = state.attach_uart(&req.port, baud_rate) {
                     attach_err = Some(e.to_string());
                 }
             }
@@ -1356,11 +1706,17 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             (status, "application/json", resp_val.to_string())
         }
         ("POST", "/api/uart/yield") => {
-            let req: PortReq = serde_json::from_str(&body).unwrap_or(PortReq {
-                port: "COM9".to_string(),
-                baud_rate: 115200,
-            });
-            state.yield_uart(&req.port);
+            let req: PortReq = if body.trim().is_empty() {
+                PortReq::default()
+            } else {
+                serde_json::from_str(&body).unwrap_or_default()
+            };
+            let uarts = resolve_uarts(&state.mcp.profile);
+            let port = req
+                .port
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| resolve_boot_uart_port(&uarts));
+            state.yield_uart(&port);
             ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
         }
         ("POST", "/api/uart/yield-all") => {
@@ -1446,7 +1802,9 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 .invoke_tool_logged("gui", &req.tool, &req.arguments)
                 .await;
             if let (Some(p), true) = (temp_port.as_deref(), was_attached) {
-                let _ = state.attach_uart(p, 115200);
+                let uarts = resolve_uarts(&state.mcp.profile);
+                let baud = resolve_baud_for_port(&uarts, p);
+                let _ = state.attach_uart(p, baud);
             }
             let _ = t0;
             match res {
@@ -2415,7 +2773,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     <div class="rail-row"><span><span id="dotD2" class="dot d-ok"></span> D2 -> J9.25 (Warm)</span><span class="mono" style="color:#94A3B8">Hi-Z</span></div>
     <div class="rail-row"><span><span id="dotD3" class="dot d-ok"></span> D3 -> J9.28 (Cold)</span><span class="mono" style="color:#94A3B8">Hi-Z</span></div>
     <div class="rail-row"><span><span class="dot d-idle"></span> XDS110</span><span class="mono" style="color:#94A3B8">S62A0198</span></div>
-    <div class="rail-row"><span><span class="dot d-ok"></span> Firmata Pool</span><span class="mono" style="color:#94A3B8">COM6 · keep_open</span></div>
+    <div class="rail-row"><span><span class="dot d-ok"></span> Firmata Pool</span><span id="firmataPoolPort" class="mono" style="color:#94A3B8">unconfigured</span></div>
     <div style="margin-top:10px;font-size:10px;color:#94A3B8;text-transform:uppercase;">Detected Host Ports</div>
     <pre id="portsList" class="mono" style="font-size:10.5px;color:#CBD5E1;white-space:pre-wrap;margin:6px 0 0;">Scanning...</pre>
   </div>
@@ -2433,6 +2791,19 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <div class="win-body" style="padding:0;display:flex;flex-direction:column;">
     <div id="twinSection" class="esd-mat">
       <div id="bootPipelineBar" class="boot-bar">
+        <details id="flashFirmware">
+          <summary>Flash Firmware</summary>
+          <p>AM62x-LP GP · USB DFU · RAM only</p>
+          <form id="dfuFirmwareForm" class="boot-bar-top" onsubmit="startUsbDfu(event)">
+            <label for="dfuImageDirectory">DFU firmware folder</label>
+            <input id="dfuImageDirectory" type="text" required spellcheck="false"
+              placeholder="D:\path\to\gp-dfu-images" style="flex:1;min-width:0">
+            <button id="dfuBootBtn" type="submit" class="boot-btn">Send U-Boot RAM Firmware</button>
+          </form>
+          <p>Use a DFU-enabled folder containing tiboot3.bin, tispl.bin and u-boot.img. Start the transfer, then reset into ROM USB DFU if the board is waiting for a reset.</p>
+          <progress id="dfuProgress" max="3" value="0" aria-label="USB DFU stage"></progress>
+          <output id="dfuBootStatus" role="status">Ready</output>
+        </details>
         <div class="boot-bar-top">
           <button id="bootBtn" type="button" class="boot-btn" onclick="startBootPipeline()">Boot Hello World (UART)</button>
           <div id="bootSteps" class="boot-steps"></div>
@@ -2444,7 +2815,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
       <svg viewBox="0 0 920 230" xmlns="http://www.w3.org/2000/svg" style="max-height:200px;width:100%;">
         <rect x="18" y="82" width="52" height="36" rx="4" fill="#1F2937" stroke="#4B5563" stroke-width="1.5"/>
         <rect x="70" y="89" width="16" height="22" fill="#94A3B8"/>
-        <text x="23" y="104" fill="#E2E8F0" font-size="9" font-family="monospace">COM6</text>
+        <text id="duePortLabel" x="23" y="104" fill="#E2E8F0" font-size="9" font-family="monospace">RESET</text>
 
         <rect x="86" y="28" width="240" height="170" rx="10" fill="#007C8C" stroke="#22D3EE" stroke-width="1.5"/>
         <text x="104" y="54" fill="#ECFEFF" font-size="13" font-weight="700">ARDUINO DUE</text>
@@ -2508,12 +2879,9 @@ const INDEX_HTML: &str = r##"<!doctype html>
         <circle id="rstStatLed" cx="745" cy="62" r="4" fill="#10B981"/><text x="754" y="65" fill="#ECFDF5" font-size="8.5" font-family="monospace">RESETSTATz</text>
 
         <g style="cursor:pointer" onclick="setStageMode('uart')">
-          <rect x="815" y="66" width="94" height="60" rx="4" fill="#1E293B" stroke="#38BDF8" stroke-width="1.2"/>
+          <rect id="ftBoxRect" x="815" y="66" width="94" height="60" rx="4" fill="#1E293B" stroke="#38BDF8" stroke-width="1.2"/>
           <text x="822" y="80" fill="#7DD3FC" font-size="8.5" font-family="monospace" font-weight="700">FT4232H</text>
-          <circle id="ft-COM9" cx="825" cy="94" r="3" fill="#475569"/><text x="831" y="97" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM9</text>
-          <circle id="ft-COM10" cx="866" cy="94" r="3" fill="#475569"/><text x="872" y="97" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM10</text>
-          <circle id="ft-COM11" cx="825" cy="112" r="3" fill="#475569"/><text x="831" y="115" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM11</text>
-          <circle id="ft-COM12" cx="866" cy="112" r="3" fill="#475569"/><text x="872" y="115" fill="#CBD5E1" font-size="7.5" font-family="monospace">COM12</text>
+          <g id="ftUartList"></g>
         </g>
         <g style="cursor:pointer" onclick="callTool('xds110_reset',{action:'toggle',delay_ms:100})">
           <rect x="815" y="138" width="94" height="36" rx="4" fill="#1E293B" stroke="#64748B" stroke-width="1.2"/>
@@ -2635,12 +3003,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
 </div>
 
 <script>
-const UARTS = [
-  { port: 'COM9', label: 'Main UART0 (RBL/SBL)' },
-  { port: 'COM10', label: 'WKUP UART0' },
-  { port: 'COM11', label: 'MCU UART0' },
-  { port: 'COM12', label: 'M4F / Main1' }
-];
+let UARTS = [];
+let uartConfigKey = '';
 let focusedPort = null;
 let tlFilter = 'all';
 let selectedLogId = null;
@@ -3041,10 +3405,40 @@ function clearUartBanner(port) {
   el.style.display = 'none';
   el.innerHTML = '';
 }
+function getUartBaud(port) {
+  const found = UARTS.find(u => u.port === port);
+  return (found && Number(found.baud_rate) > 0) ? Number(found.baud_rate) : 115200;
+}
+function getMainUartPort() {
+  const main = UARTS.find(u => (u.role || '').toLowerCase() === 'main');
+  return main ? main.port : (UARTS[0] ? UARTS[0].port : null);
+}
+function syncInterfaces(d) {
+  const next = Array.isArray(d?.interfaces?.uarts) ? d.interfaces.uarts : [];
+  const nextKey = JSON.stringify(next.map(u => [u.port, u.label, u.role || '', Number(u.baud_rate) || 115200]));
+  if (nextKey === uartConfigKey) return;
+  for (const old of Object.keys(uartSockets)) closeUartSocket(old);
+  for (const old of Object.keys(uartTerms)) {
+    try { uartTerms[old]?.term?.dispose?.(); } catch (_) {}
+    delete uartTerms[old];
+  }
+  UARTS = next.map(u => ({
+    port: String(u.port || ''),
+    label: String(u.label || u.port || ''),
+    role: u.role || null,
+    baud_rate: Number(u.baud_rate) || 115200,
+    auto_attach: !!u.auto_attach
+  })).filter(u => u.port);
+  uartConfigKey = nextKey;
+  uartPanesInitialized = false;
+  if (focusedPort && !UARTS.some(u => u.port === focusedPort)) {
+    focusedPort = null;
+  }
+}
 async function attachPort(port) {
   clearUartBanner(port);
   try {
-    const r = await fetch('/api/uart/attach', { method: 'POST', body: JSON.stringify({ port, baud_rate: 115200 }) });
+    const r = await fetch('/api/uart/attach', { method: 'POST', body: JSON.stringify({ port, baud_rate: getUartBaud(port) }) });
     let data = {};
     try { data = await r.json(); } catch (_) {}
     if (!r.ok || !data.ok) {
@@ -3061,7 +3455,7 @@ async function forceKillPort(port, reattach = true) {
   try {
     const r = await fetch('/api/uart/force-kill', {
       method: 'POST',
-      body: JSON.stringify({ port, reattach, baud_rate: 115200 })
+      body: JSON.stringify({ port, reattach, baud_rate: getUartBaud(port) })
     });
     let data = {};
     try { data = await r.json(); } catch (_) {}
@@ -3487,23 +3881,29 @@ function initUartPanes() {
     pane.className = 'uart-pane pane-obs';
     pane.innerHTML = `
       <div class="uart-head">
-        <span class="mono">${u.port} · ${u.label}</span>
+        <span class="mono">${esc(u.port)} · ${esc(u.label)}</span>
         <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
-          <span id="pill-${u.port}" class="pill p-obs">OBSERVER · FREE</span>
-          <span id="ws-${u.port}" class="pill p-ws" style="display:none;">WS LIVE</span>
-          <select id="eol-${u.port}" class="uart-eol-select" title="Line ending" onchange="setUartEol('${u.port}', this.value)">
+          <span id="pill-${esc(u.port)}" class="pill p-obs">OBSERVER · FREE</span>
+          <span id="ws-${esc(u.port)}" class="pill p-ws" style="display:none;">WS LIVE</span>
+          <select id="eol-${esc(u.port)}" class="uart-eol-select" title="Line ending">
             <option value="crlf" ${eol==='crlf'?'selected':''}>\\r\\n (CRLF)</option>
             <option value="lf" ${eol==='lf'?'selected':''}>\\n (LF)</option>
           </select>
-          <button class="win-btn" onclick="clearUart('${u.port}')" title="Clear terminal">Clear</button>
-          <button id="attbtn-${u.port}" class="win-btn" onclick="attachPort('${u.port}')">Attach</button>
-          <button id="killbtn-${u.port}" class="win-btn danger" onclick="forceKillPort('${u.port}', true)" title="Force-kill busy process holding ${u.port} &amp; attach">Kill Busy</button>
-          <button id="focbtn-${u.port}" class="win-btn" onclick="toggleFocusPort('${u.port}')">1x</button>
+          <button id="clrbtn-${esc(u.port)}" class="win-btn" title="Clear terminal">Clear</button>
+          <button id="attbtn-${esc(u.port)}" class="win-btn">Attach</button>
+          <button id="killbtn-${esc(u.port)}" class="win-btn danger" title="Force-kill busy process holding ${esc(u.port)} &amp; attach">Kill Busy</button>
+          <button id="focbtn-${esc(u.port)}" class="win-btn">1x</button>
         </div>
       </div>
-      <div id="err-${u.port}" class="uart-err-banner"></div>
-      <div id="termwrap-${u.port}" class="uart-term-wrap" title="Click to focus PTY terminal (TeraTerm mode)"></div>`;
+      <div id="err-${esc(u.port)}" class="uart-err-banner"></div>
+      <div id="termwrap-${esc(u.port)}" class="uart-term-wrap" title="Click to focus PTY terminal (TeraTerm mode)"></div>`;
     gridEl.appendChild(pane);
+
+    document.getElementById('eol-' + u.port)?.addEventListener('change', e => setUartEol(u.port, e.target.value));
+    document.getElementById('clrbtn-' + u.port)?.addEventListener('click', () => clearUart(u.port));
+    document.getElementById('attbtn-' + u.port)?.addEventListener('click', () => attachPort(u.port));
+    document.getElementById('killbtn-' + u.port)?.addEventListener('click', () => forceKillPort(u.port, true));
+    document.getElementById('focbtn-' + u.port)?.addEventListener('click', () => toggleFocusPort(u.port));
 
     const wrapEl = document.getElementById('termwrap-' + u.port);
     const { term, fitAddon } = createTerminalInstance(wrapEl);
@@ -3551,6 +3951,7 @@ function setFilter(f, btn) {
 }
 
 function renderUarts(d) {
+  syncInterfaces(d);
   initUartPanes();
   const gridEl = document.getElementById('uartGrid');
   gridEl.className = focusedPort ? 'uart-grid focus-one' : 'uart-grid';
@@ -3656,6 +4057,38 @@ function renderTimeline(d) {
 
 function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
+let dfuRequestPending = false;
+let dfuRequestError = '';
+
+async function startUsbDfu(event) {
+  event.preventDefault();
+  dfuRequestPending = true;
+  dfuRequestError = '';
+  document.getElementById('dfuBootBtn').disabled = true;
+  try {
+    const image_directory = document.getElementById('dfuImageDirectory').value.trim();
+    const response = await fetch('/api/boot/usb-dfu', {
+      method: 'POST', body: JSON.stringify({ image_directory })
+    });
+    if (!response.ok) dfuRequestError = (await response.json()).error || 'USB DFU request failed';
+  } catch (error) {
+    dfuRequestError = String(error);
+  } finally {
+    dfuRequestPending = false;
+    await refresh();
+  }
+}
+
+function renderUsbDfu(data) {
+  const status = data.dfu_boot || {};
+  document.getElementById('dfuBootBtn').disabled = dfuRequestPending || !!status.active || !!data.boot_pipeline?.active;
+  document.getElementById('bootBtn').disabled = !!status.active || !!data.boot_pipeline?.active;
+  document.getElementById('dfuProgress').value = status.active ? Math.max(0, status.stage - 1) : (status.failed ? Math.max(0, status.stage - 1) : status.stage || 0);
+  const text = status.stage ? `Stage ${status.stage}/3 · ${status.message}` : status.message;
+  const output = document.getElementById('dfuBootStatus');
+  output.textContent = dfuRequestError || text || 'Ready';
+}
+
 async function startBootPipeline() {
   const btn = document.getElementById('bootBtn');
   if (btn) btn.disabled = true;
@@ -3676,6 +4109,51 @@ function pulseResetTwin(mode) {
     dot?.classList.remove('glow-amber');
     if (led) led.setAttribute('fill', '#10B981');
   }, 600);
+}
+
+function renderBenchTwin(d) {
+  const resetPort = d?.interfaces?.reset_port || null;
+  const dueLabel = document.getElementById('duePortLabel');
+  if (dueLabel) dueLabel.textContent = resetPort || 'N/A';
+  const poolEl = document.getElementById('firmataPoolPort');
+  if (poolEl) poolEl.textContent = resetPort ? `${resetPort} · keep_open` : 'unconfigured';
+
+  const listEl = document.getElementById('ftUartList');
+  const boxRect = document.getElementById('ftBoxRect');
+  if (!listEl) return;
+
+  const attached = d.attached_uarts || {};
+  const bp = d.boot_pipeline || {};
+  const mainPort = getMainUartPort();
+  const rows = Math.max(2, Math.ceil(UARTS.length / 2));
+  if (boxRect) boxRect.setAttribute('height', String(24 + rows * 18));
+
+  const svgNs = 'http://www.w3.org/2000/svg';
+  listEl.replaceChildren();
+  UARTS.forEach((u, idx) => {
+    const col = idx % 2;
+    const row = Math.floor(idx / 2);
+    const cx = col === 0 ? 825 : 866;
+    const cy = 94 + row * 18;
+    const activeTransfer = u.port === mainPort && bp.active && ['rbl_ready', 'sbl_uart', 'appimages'].includes(bp.stage);
+
+    const circle = document.createElementNS(svgNs, 'circle');
+    circle.setAttribute('id', 'ft-' + u.port);
+    circle.setAttribute('cx', String(cx));
+    circle.setAttribute('cy', String(cy));
+    circle.setAttribute('r', '3');
+    circle.setAttribute('fill', activeTransfer ? '#38BDF8' : attached[u.port] ? '#10B981' : '#475569');
+    listEl.appendChild(circle);
+
+    const text = document.createElementNS(svgNs, 'text');
+    text.setAttribute('x', String(cx + 6));
+    text.setAttribute('y', String(cy + 3));
+    text.setAttribute('fill', '#CBD5E1');
+    text.setAttribute('font-size', '7.5');
+    text.setAttribute('font-family', 'monospace');
+    text.textContent = u.port;
+    listEl.appendChild(text);
+  });
 }
 
 function renderBootPipeline(d) {
@@ -3726,14 +4204,6 @@ function renderBootPipeline(d) {
     const transferring = bp.active && ['rbl_ready', 'sbl_uart', 'appimages'].includes(bp.stage);
     trace.classList.toggle('uart-trace-active', transferring);
   }
-
-  const attached = d.attached_uarts || {};
-  for (const p of ['COM9', 'COM10', 'COM11', 'COM12']) {
-    const dot = document.getElementById('ft-' + p);
-    if (!dot) continue;
-    const activeTransfer = p === 'COM9' && bp.active && ['rbl_ready', 'sbl_uart', 'appimages'].includes(bp.stage);
-    dot.setAttribute('fill', activeTransfer ? '#38BDF8' : attached[p] ? '#10B981' : '#475569');
-  }
 }
 
 async function refresh() {
@@ -3742,7 +4212,10 @@ async function refresh() {
   lastStatus = d;
   document.getElementById('boardName').textContent = `${d.board.display_name} (${d.board.soc})`;
   document.getElementById('portsList').textContent = d.ports.length ? d.ports.join('\n') : 'No COM ports';
+  syncInterfaces(d);
   renderBootPipeline(d);
+  renderUsbDfu(d);
+  renderBenchTwin(d);
   renderUarts(d);
   renderTimeline(d);
   refreshLogicStatus().catch(() => {});
@@ -4151,7 +4624,14 @@ window.addEventListener('keydown', e => {
   if (e.altKey && e.key.toLowerCase() === 'w') { e.preventDefault(); callTool('reset_target', { mode: 'warm' }); }
   if (e.altKey && e.key.toLowerCase() === 'c') { e.preventDefault(); confirmCold(); }
   if (e.altKey && e.key.toLowerCase() === 'y') { e.preventDefault(); yieldAll(); }
-  if (e.altKey && ['1','2','3','4'].includes(e.key)) { e.preventDefault(); focusedPort = UARTS[Number(e.key)-1].port; if (lastStatus) renderUarts(lastStatus); }
+  if (e.altKey && ['1','2','3','4'].includes(e.key)) {
+    const idx = Number(e.key) - 1;
+    if (idx < UARTS.length) {
+      e.preventDefault();
+      focusedPort = UARTS[idx].port;
+      if (lastStatus) renderUarts(lastStatus);
+    }
+  }
   if (e.key === 'Escape') {
     const menu = document.getElementById('panesMenu');
     if (menu && !menu.hasAttribute('hidden')) { closePanesMenu(); return; }
@@ -4213,10 +4693,10 @@ mod tests {
             "soc-m4f",
             "soc-a53",
             "uartDataTrace",
-            "ft-COM9",
-            "ft-COM10",
-            "ft-COM11",
-            "ft-COM12",
+            "ftBoxRect",
+            "ftUartList",
+            "duePortLabel",
+            "firmataPoolPort",
             "rstStatLed",
         ] {
             assert!(
@@ -4227,6 +4707,87 @@ mod tests {
         assert!(INDEX_HTML.contains("SW1/SW2: UART BOOT"));
         assert!(INDEX_HTML.contains("Boot Hello World (UART)"));
         assert!(INDEX_HTML.contains("/api/boot"));
+        assert!(INDEX_HTML.contains("syncInterfaces"));
+        assert!(INDEX_HTML.contains("renderBenchTwin"));
+        assert!(INDEX_HTML.contains("d?.interfaces?.uarts"));
+        for hardcoded in ["COM6", "COM9", "COM10", "COM11", "COM12"] {
+            assert!(
+                !INDEX_HTML.contains(hardcoded),
+                "INDEX_HTML should not hardcode {hardcoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_interfaces_falls_back_and_respects_profile_roles() {
+        let empty = hil_proto::BoardProfile {
+            id: "am62x_sk".to_string(),
+            display_name: "Fallback".to_string(),
+            soc: "AM62X".to_string(),
+            probe: None,
+            observers: vec![],
+            reset_chain: vec![],
+            uarts: vec![],
+            logic: None,
+        };
+        let fallback = super::resolve_interfaces(&empty);
+        assert_eq!(fallback.reset_port, None);
+        assert_eq!(fallback.uarts.len(), 4);
+        assert_eq!(super::resolve_boot_uart_port(&fallback.uarts), "COM9");
+        assert_eq!(
+            super::resolve_verify_uarts(&fallback.uarts)
+                .into_iter()
+                .map(|u| u.port.as_str())
+                .collect::<Vec<_>>(),
+            vec!["COM10", "COM11"]
+        );
+
+        let custom = hil_proto::BoardProfile {
+            id: "am62x_sk".to_string(),
+            display_name: "Custom".to_string(),
+            soc: "AM62X".to_string(),
+            probe: None,
+            observers: vec![],
+            reset_chain: vec![hil_proto::ResetStepConfig {
+                plugin: "firmata".to_string(),
+                kind: hil_proto::ResetKind::Warm,
+                enabled: true,
+                boot_timeout_ms: 4000,
+                config: serde_json::json!({ "port": "COM18" }),
+            }],
+            uarts: vec![
+                hil_proto::UartConfig {
+                    port: "COM20".to_string(),
+                    label: "Main Custom".to_string(),
+                    role: Some("main".to_string()),
+                    baud_rate: 921_600,
+                    auto_attach: false,
+                },
+                hil_proto::UartConfig {
+                    port: "COM21".to_string(),
+                    label: "WKUP Custom".to_string(),
+                    role: Some("wkup".to_string()),
+                    baud_rate: 115_200,
+                    auto_attach: false,
+                },
+            ],
+            logic: None,
+        };
+        let resolved = super::resolve_interfaces(&custom);
+        assert_eq!(resolved.reset_port.as_deref(), Some("COM18"));
+        assert_eq!(resolved.uarts.len(), 2);
+        assert_eq!(super::resolve_boot_uart_port(&resolved.uarts), "COM20");
+        assert_eq!(super::resolve_baud_for_port(&resolved.uarts, "COM20"), 921_600);
+        assert_eq!(super::resolve_baud_for_port(&resolved.uarts, "COM99"), 115_200);
+        assert_eq!(
+            super::resolve_verify_uarts(&resolved.uarts)
+                .into_iter()
+                .map(|u| u.port.as_str())
+                .collect::<Vec<_>>(),
+            vec!["COM21"]
+        );
+        let steps = super::initial_boot_steps(Some("COM20"));
+        assert_eq!(steps[1].label, "RBL Ready (COM20)");
     }
 
     #[test]
@@ -4654,7 +5215,20 @@ mod tests {
             soc: "AM62X".to_string(),
             probe: None,
             observers: vec![],
-            reset_chain: vec![],
+            reset_chain: vec![hil_proto::ResetStepConfig {
+                plugin: "firmata".to_string(),
+                kind: hil_proto::ResetKind::Warm,
+                enabled: true,
+                boot_timeout_ms: 4000,
+                config: serde_json::json!({ "port": "COM18" }),
+            }],
+            uarts: vec![hil_proto::UartConfig {
+                port: "COM20".to_string(),
+                label: "Main UART0".to_string(),
+                role: Some("main".to_string()),
+                baud_rate: 115_200,
+                auto_attach: false,
+            }],
             logic: None,
         };
         let mcp = Arc::new(McpServer::with_logic_url(
@@ -4669,6 +5243,7 @@ mod tests {
             logic_busy: tokio::sync::Mutex::new(()),
             attached_uarts: std::sync::Mutex::new(HashMap::new()),
             boot_pipeline: std::sync::Mutex::new(BootPipelineState::default()),
+            dfu_boot: std::sync::Mutex::new(super::DfuBootStatus::default()),
             auto_burst: std::sync::Mutex::new(super::AutoBurstState::default()),
         });
         let studio_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4696,6 +5271,11 @@ mod tests {
             let body_part = text.split("\r\n\r\n").nth(1).unwrap_or("");
             serde_json::from_str(body_part).unwrap()
         }
+
+        let status = http_call(studio_addr, "GET", "/api/status", "").await;
+        assert_eq!(status["interfaces"]["reset_port"], "COM18");
+        assert_eq!(status["interfaces"]["uarts"][0]["port"], "COM20");
+        assert_eq!(status["interfaces"]["uarts"][0]["role"], "main");
 
         let st = http_call(studio_addr, "GET", "/api/logic/status", "").await;
         assert_eq!(st["connected"], true);

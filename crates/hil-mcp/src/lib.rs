@@ -1315,6 +1315,7 @@ mod tests {
             probe: None,
             observers: vec![],
             reset_chain: vec![],
+            uarts: vec![],
             logic: None,
         }
     }

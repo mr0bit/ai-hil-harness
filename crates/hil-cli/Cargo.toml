@@ -16,6 +16,7 @@ hil-plugins = { path = "../hil-plugins" }
 hil-proto = { path = "../hil-proto" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 serialport = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }

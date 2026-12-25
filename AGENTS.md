@@ -31,3 +31,53 @@ NEVER put raw HTML inside a ```` ```orca-visual ```` code fence. Instead, follow
 
 ### 3. Diagrams
 - For state machines, sequences, and block diagrams, use standard fenced ```` ```mermaid ```` blocks (Orca renders them natively with theme support).
+
+## Pre-Flight Interface Discovery & Launch Workflow
+
+COM port numbers change across USB hubs and host machines. Before starting `ai-hil serve`, always discover attached serial devices dynamically instead of assuming hardcoded ports:
+
+1. **Discover ports as JSON:**
+   ```powershell
+   ai-hil ports --json
+   ```
+   Inspect each entry's `port_name`, `port_type`, `vid`, `pid`, `serial_number`, `manufacturer`, and `product`.
+
+2. **Match hardware interfaces:**
+   - **Arduino Due (`reset_port`):** Match the Firmata reset controller (e.g., USB VID `0x2341`, PID `0x003D`/`0x003E`, or `manufacturer`/`product` mentioning Arduino Due).
+   - **Target EVM UARTs (`uarts`):** Match the board's multi-channel UART bridge (e.g., FTDI `FT4232H` VID `0x0403` / PID `0x6011` or TI XDS110 VID `0x0451` / PID `0xBEF3`) and assign roles:
+     - `main` — Main UART0 (RBL/SBL/U-Boot bootloader port)
+     - `wkup` — WKUP UART0
+     - `mcu` — MCU UART0
+     - `m4f` — M4F / Main1 UART
+
+3. **Write an `interfaces.json` (or `.yaml` / `.yml`) override file:**
+   ```json
+   {
+     "reset_port": "COM6",
+     "uarts": [
+       { "port": "COM9",  "label": "Main UART0 (RBL/SBL)", "role": "main", "baud_rate": 115200, "auto_attach": false },
+       { "port": "COM10", "label": "WKUP UART0",           "role": "wkup", "baud_rate": 115200, "auto_attach": false },
+       { "port": "COM11", "label": "MCU UART0",            "role": "mcu",  "baud_rate": 115200, "auto_attach": false },
+       { "port": "COM12", "label": "M4F / Main1",          "role": "m4f",  "baud_rate": 115200, "auto_attach": false }
+     ]
+   }
+   ```
+   `baud_rate` defaults to `115200` and `auto_attach` defaults to `false` if omitted.
+
+4. **Launch Studio with the discovered overrides:**
+   ```powershell
+   ai-hil serve --profile profiles/boards/am62x_sk.yaml --interfaces interfaces.json
+   ```
+   `--interfaces` applies `reset_port` to all `firmata` steps in `reset_chain`, replaces `board.uarts`, and updates the `uart_banner` observer port for the `main` role. Resolved interfaces are exposed via `GET /api/status` under `interfaces: { reset_port, uarts }`.
+   `ai-hil reset` also accepts `--interfaces interfaces.json` for scriptable resets.
+
+## TI USB DFU eMMC Flashing & `sbl_mmc` Boot (`texas-instruments\`)
+
+Board-config-driven Windows PowerShell scripts under `texas-instruments\` handle USB DFU + Fastboot eMMC flashing and `sbl_mmc` booting across TI EVMs (starting with `am62x-lp-evm`):
+
+- **Board configs:** `texas-instruments\boards\<board>\board.json` (JSON parsed natively with `ConvertFrom-Json`; add a new board by copying a folder and editing `board.json` — no script edits required).
+- **One-time Windows USB tool setup:** `.\texas-instruments\scripts\setup_windows_tools.ps1` (`fastboot.exe`, `dfu-util.exe`, `zadig.exe` for WinUSB on `VID 0451 / PID 6165`).
+- **Flash eMMC:** `.\texas-instruments\scripts\flash_dfu_emmc.ps1 -Board am62x-lp-evm -Interfaces interfaces.json` (supports `-DryRun`, `-SkipReset`, `-Profile`, `-MainUart`, `-BaudRate`).
+- **Boot `sbl_mmc` over DFU:** `.\texas-instruments\scripts\boot_dfu_sbl_mmc.ps1 -Board am62x-lp-evm -Interfaces interfaces.json` (supports `-DryRun`, `-SkipReset`, `-Profile`).
+
+See `texas-instruments\README.md` for full setup and board-extension instructions.

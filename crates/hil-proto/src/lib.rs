@@ -16,6 +16,26 @@ pub enum ResetMode {
     Cold,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UartConfig {
+    pub port: String,
+    pub label: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default = "default_uart_baud_rate")]
+    pub baud_rate: u32,
+    #[serde(default)]
+    pub auto_attach: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InterfaceOverrides {
+    #[serde(default)]
+    pub reset_port: Option<String>,
+    #[serde(default)]
+    pub uarts: Option<Vec<UartConfig>>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoardProfile {
     pub id: String,
@@ -27,6 +47,8 @@ pub struct BoardProfile {
     pub observers: Vec<ObserverBinding>,
     #[serde(default)]
     pub reset_chain: Vec<ResetStepConfig>,
+    #[serde(default)]
+    pub uarts: Vec<UartConfig>,
     #[serde(default)]
     pub logic: Option<LogicConfig>,
 }
@@ -186,4 +208,53 @@ fn default_one() -> u8 {
 
 fn default_i2c_address_display() -> String {
     "7-bit".to_string()
+}
+
+fn default_uart_baud_rate() -> u32 {
+    115_200
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uart_config_applies_serde_defaults() {
+        let json = r#"{"port":"COM14","label":"Main UART0"}"#;
+        let cfg: UartConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.port, "COM14");
+        assert_eq!(cfg.label, "Main UART0");
+        assert_eq!(cfg.role, None);
+        assert_eq!(cfg.baud_rate, 115_200);
+        assert!(!cfg.auto_attach);
+    }
+
+    #[test]
+    fn board_profile_defaults_uarts_to_empty() {
+        let json = r#"{"id":"test","display_name":"Test","soc":"AM62X"}"#;
+        let profile: BoardProfile = serde_json::from_str(json).unwrap();
+        assert!(profile.uarts.is_empty());
+    }
+
+    #[test]
+    fn interface_overrides_roundtrip_json() {
+        let json = r#"{
+            "reset_port": "COM8",
+            "uarts": [
+                { "port": "COM14", "label": "Main UART0", "role": "main" },
+                { "port": "COM15", "label": "WKUP UART0", "role": "wkup", "baud_rate": 921600, "auto_attach": true }
+            ]
+        }"#;
+        let ov: InterfaceOverrides = serde_json::from_str(json).unwrap();
+        assert_eq!(ov.reset_port.as_deref(), Some("COM8"));
+        let uarts = ov.uarts.as_ref().unwrap();
+        assert_eq!(uarts.len(), 2);
+        assert_eq!(uarts[0].baud_rate, 115_200);
+        assert!(!uarts[0].auto_attach);
+        assert_eq!(uarts[1].baud_rate, 921_600);
+        assert!(uarts[1].auto_attach);
+        let serialized = serde_json::to_string(&ov).unwrap();
+        let reparsed: InterfaceOverrides = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(ov, reparsed);
+    }
 }

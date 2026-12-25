@@ -1,0 +1,51 @@
+{
+  "board": "am62x-lp-evm",
+  "soc": "am62x",
+  "ai_hil_profile": "profiles/boards/am62x_sk.yaml",
+  "usb_dfu": {
+    "vid": "0451",
+    "pid": "6165",
+    "reset_mode": "warm",
+    "device_wait_s": 20
+  },
+  "dfu_flash_stages": [
+    {
+      "alt": "bootloader",
+      "file": "binaries/tiboot3.bin"
+    },
+    {
+      "alt": "tispl.bin",
+      "file": "binaries/tispl.bin"
+    },
+    {
+      "alt": "u-boot.img",
+      "file": "binaries/u-boot.img"
+    }
+  ],
+  "fastboot": {
+    "uart_command": "fastboot 0",
+    "prompt_regex": "=>",
+    "device_wait_s": 20,
+    "images": [
+      {
+        "partition": "tiboot3",
+        "file": "binaries/sbl_emmc_stage1.release.hs_fs.tiimage",
+        "offset": "0x0"
+      },
+      {
+        "partition": "sbl_stage2",
+        "file": "binaries/sbl_emmc_stage2.release.appimage.hs_fs",
+        "offset": "0x80000"
+      },
+      {
+        "partition": "appimage",
+        "file": "binaries/appimage",
+        "offset": "0x100000"
+      }
+    ]
+  },
+  "dfu_boot_sbl_mmc": {
+    "alt": "bootloader",
+    "file": "binaries/sbl_emmc_stage1.release.hs_fs.tiimage"
+  }
+}
