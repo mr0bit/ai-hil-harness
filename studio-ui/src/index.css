@@ -1009,3 +1009,37 @@ html:not([data-theme="flowos"]) [class*="ring-[#F05832]"] {
 [data-theme="paper"] [class*="border-[#1C1F1B]/"] {
   border-color: var(--border-subtle);
 }
+
+/* ========================================================================= */
+/* RESPONSIVE TABLET & MOBILE TOUCH REFINEMENTS                              */
+/* ========================================================================= */
+
+/* Enlarged 18px touch hit-area over .flowos-sep-pill for tablet splitters */
+.tablet-sep-v {
+  width: 18px;
+}
+
+.tablet-sep-h {
+  height: 18px;
+}
+
+/* Show 38px UART Touch Accessory Bar strictly on coarse pointer devices */
+@media (pointer: coarse) {
+  .uart-touch-bar {
+    display: flex;
+  }
+}
+
+/* Ensure zero backdrop-filter on mobile bottom nav */
+.mobile-bottom-nav {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Minimum 44x44 touch targets on mobile for UART header controls */
+@media (max-width: 767px) {
+  .uart-pane-header button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

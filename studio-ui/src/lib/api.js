@@ -194,6 +194,20 @@ export function mapToolLogsToEvents(toolLogs = []) {
       } else if (toolName === 'reset_target') {
         const mode = log.params?.mode || resultObj?.kind || 'warm';
         summary = `${mode} reset via ${resultObj?.plugin_used || 'firmata'} (${durationMs}ms)`;
+      } else if (toolName === 'uart_attach') {
+        summary = `Attached ${log.params?.port || ''} @ ${log.params?.baud_rate || 115200}`;
+      } else if (toolName === 'uart_yield') {
+        summary = `Yielded ${log.params?.port || ''} to observer`;
+      } else if (toolName === 'uart_clear') {
+        summary = `Cleared ${log.params?.port || ''} buffer`;
+      } else if (toolName === 'uart_tx') {
+        const port = log.params?.port || '';
+        const raw = String(log.params?.data ?? '').replace(/\u0003/g, '^C').replace(/\r|\n/g, ' ').trim();
+        const bytes = resultObj?.bytes ?? '';
+        summary = `TX ${port}: ${raw ? `"${raw.slice(0, 48)}"` : '(empty)'}${bytes !== '' ? ` (${bytes}B)` : ''}`;
+      } else if (toolName === 'force_kill_uart_busy') {
+        const killed = Array.isArray(resultObj?.killed) ? resultObj.killed.length : 0;
+        summary = `Force-release ${log.params?.port || ''}: killed ${killed}`;
       } else if (typeof resultObj?.message === 'string') {
         summary = resultObj.message;
       } else if (resultObj?.matched_line) {

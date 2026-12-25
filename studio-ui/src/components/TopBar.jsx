@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { BOARD_INFO as DEFAULT_BOARD_INFO } from '../data/mockBench';
 
-function HilHarnessLogo({ className = '' }) {
+export function HilHarnessLogo({ className = '' }) {
   return (
     <svg
       width="44"

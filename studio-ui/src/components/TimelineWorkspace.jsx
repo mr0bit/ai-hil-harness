@@ -1,10 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Clock, Code2, Search } from 'lucide-react';
 
-const FILTERS = ['All', 'AI Agent', 'GUI'];
+const FILTERS = ['All', 'MCP', 'GUI', 'UART'];
 
-function isAgentSource(source) {
-  return source === 'mcp-http' || source === 'AI';
+function getSourceKind(source, tool) {
+  const s = String(source || '').toLowerCase();
+  if (s === 'uart' || s === 'uart-http') return 'uart';
+  if (s === 'gui') return 'gui';
+  if (s === 'mcp-http' || s === 'mcp' || s === 'ai' || s === 'agent') return 'mcp';
+  const t = String(tool || '').toLowerCase();
+  if (t.startsWith('uart_') || t === 'force_kill_uart_busy') return 'uart';
+  return 'mcp';
+}
+
+function getSourceMeta(source, tool) {
+  const kind = getSourceKind(source, tool);
+  if (kind === 'gui') return { label: 'GUI', badgeClass: 'bg-[#ECECE6] text-[#4D514B]' };
+  if (kind === 'uart') return { label: 'UART', badgeClass: 'bg-[#E5EFFC] text-[#2F5FA3]' };
+  return { label: 'MCP', badgeClass: 'bg-[#FCECE7] text-[#C83D1A]' };
 }
 
 export default function TimelineWorkspace({ events, initialSelectedId = null }) {
@@ -21,9 +34,10 @@ export default function TimelineWorkspace({ events, initialSelectedId = null }) 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return events.filter((e) => {
-      const isAgent = isAgentSource(e.source);
-      if (filter === 'AI Agent' && !isAgent) return false;
-      if (filter === 'GUI' && isAgent) return false;
+      const kind = getSourceKind(e.source, e.tool);
+      if (filter === 'MCP' && kind !== 'mcp') return false;
+      if (filter === 'GUI' && kind !== 'gui') return false;
+      if (filter === 'UART' && kind !== 'uart') return false;
       if (!q) return true;
       return (
         e.tool.toLowerCase().includes(q) ||
@@ -80,7 +94,7 @@ export default function TimelineWorkspace({ events, initialSelectedId = null }) 
           ) : (
             filtered.map((evt) => {
               const active = selected?.id === evt.id;
-              const isAgent = isAgentSource(evt.source);
+              const sourceMeta = getSourceMeta(evt.source, evt.tool);
               return (
                 <button
                   key={evt.id}
@@ -93,13 +107,9 @@ export default function TimelineWorkspace({ events, initialSelectedId = null }) 
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
-                          isAgent
-                            ? 'bg-[#FCECE7] text-[#C83D1A]'
-                            : 'bg-[#ECECE6] text-[#4D514B]'
-                        }`}
+                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-[10px] font-semibold ${sourceMeta.badgeClass}`}
                       >
-                        {isAgent ? 'AI Agent' : 'GUI'}
+                        {sourceMeta.label}
                       </span>
                       <span className="font-mono text-[12.5px] font-semibold text-[#1C1F1B]">
                         {evt.tool}

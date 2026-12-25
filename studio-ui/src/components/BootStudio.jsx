@@ -137,8 +137,8 @@ export default function BootStudio({
 
         {mode === 'dfu' ? (
           <div className="flex min-w-0 flex-1 flex-col gap-3.5 @lg:gap-4 animate-fade-in">
-            {/* Artifact Folder */}
-            <div className="min-w-0">
+            {/* Artifact Folder (below Pipeline & CTA on narrow/mobile) */}
+            <div className="order-3 min-w-0 @2xl:order-1">
               <label
                 htmlFor="dfu-dir"
                 className="mb-1.5 block text-[11.5px] font-medium text-[#5E625B]"
@@ -153,7 +153,7 @@ export default function BootStudio({
                   value={dirPath}
                   onChange={(e) => handleDirChange(e.target.value)}
                   spellCheck={false}
-                  className="h-10 w-full min-w-0 truncate rounded-full border border-white/90 bg-white/75 pl-10 pr-3.5 font-mono text-[11.5px] text-[#1C1F1B] shadow-xs outline-none transition placeholder:text-[#8B8F87] focus:border-[#F05832]/40 focus:bg-white focus:ring-4 focus:ring-[#F05832]/10"
+                  className="h-11 w-full min-w-0 truncate rounded-full border border-white/90 bg-white/75 pl-10 pr-3.5 font-mono text-[16px] text-[#1C1F1B] shadow-xs outline-none transition placeholder:text-[#8B8F87] focus:border-[#F05832]/40 focus:bg-white focus:ring-4 focus:ring-[#F05832]/10 md:h-10 md:text-[11.5px]"
                 />
               </div>
               <p className="mt-1.5 truncate pl-1.5 font-mono text-[10.5px] text-[#7A7E76]">
@@ -161,8 +161,8 @@ export default function BootStudio({
               </p>
             </div>
 
-            {/* Reset Mode Pills */}
-            <div className="min-w-0">
+            {/* Reset Mode Pills (below Pipeline & CTA on narrow/mobile) */}
+            <div className="order-4 min-w-0 @2xl:order-2">
               <label className="mb-1.5 block text-[11.5px] font-medium text-[#5E625B]">
                 Pre-Boot Reset Mode
               </label>
@@ -174,7 +174,7 @@ export default function BootStudio({
                       key={rm}
                       type="button"
                       onClick={() => setResetMode(rm)}
-                      className={`h-9 min-w-0 truncate rounded-full px-2.5 text-[11px] font-medium transition ${
+                      className={`h-11 min-w-0 truncate rounded-full px-2.5 text-[11.5px] font-medium transition md:h-9 md:text-[11px] ${
                         selected
                           ? 'bg-[#1C1F1B] text-white shadow-sm'
                           : 'border border-white/90 bg-white/70 text-[#4D514B] hover:bg-white hover:text-[#1C1F1B]'
@@ -187,8 +187,8 @@ export default function BootStudio({
               </div>
             </div>
 
-            {/* 4-Stage Pipeline */}
-            <div className="min-w-0 rounded-[18px] border border-white/85 bg-[#F6F6F0]/80 p-3 @lg:p-4">
+            {/* 4-Stage Pipeline (primary above-the-fold on mobile) */}
+            <div className="order-1 min-w-0 rounded-[18px] border border-white/85 bg-[#F6F6F0]/80 p-3 @lg:p-4 @2xl:order-3">
               <div className="mb-2.5 flex min-w-0 flex-wrap items-center justify-between gap-2 text-[11.5px]">
                 <span className="min-w-0 truncate font-medium text-[#1C1F1B]">
                   {dfuState?.message || (
@@ -255,12 +255,12 @@ export default function BootStudio({
               </div>
             </div>
 
-            <div className="mt-auto pt-0.5">
+            <div className="order-2 pt-0.5 @2xl:order-4 @2xl:mt-auto">
               <button
                 type="button"
                 disabled={isRunning}
                 onClick={() => onRunDfu?.({ dirPath, resetMode })}
-                className="btn-signal inline-flex h-11 w-full items-center justify-center gap-2 rounded-full px-4 text-[12.5px] font-medium disabled:cursor-not-allowed disabled:opacity-60"
+                className="btn-signal inline-flex h-12 w-full items-center justify-center gap-2 rounded-full px-4 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-60 md:h-11 md:text-[12.5px]"
               >
                 {dfuState?.running ? (
                   <>
@@ -386,7 +386,7 @@ export default function BootStudio({
                 type="button"
                 disabled={isRunning}
                 onClick={() => onRunHello?.()}
-                className="btn-signal inline-flex h-11 w-full items-center justify-center gap-2 rounded-full px-4 text-[12.5px] font-medium disabled:cursor-not-allowed disabled:opacity-60"
+                className="btn-signal inline-flex h-12 w-full items-center justify-center gap-2 rounded-full px-4 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-60 md:h-11 md:text-[12.5px]"
               >
                 {helloState?.running ? (
                   <>

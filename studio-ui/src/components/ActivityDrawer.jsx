@@ -50,12 +50,40 @@ function getStatus(evt) {
   return 'ok';
 }
 
+function getSourceKind(evt) {
+  const s = String(evt?.source || '').toLowerCase();
+  if (s === 'uart' || s === 'uart-http') return 'uart';
+  if (s === 'gui') return 'gui';
+  if (s === 'mcp-http' || s === 'mcp' || s === 'ai' || s === 'agent') return 'mcp';
+  const t = String(evt?.tool || '').toLowerCase();
+  if (t.startsWith('uart_') || t === 'force_kill_uart_busy') return 'uart';
+  return 'mcp';
+}
+
 function isGuiEvent(evt) {
-  return evt.source?.toLowerCase() === 'gui';
+  return getSourceKind(evt) === 'gui';
 }
 
 function getSourceLabel(evt) {
-  return isGuiEvent(evt) ? 'GUI' : 'AI Agent';
+  const kind = getSourceKind(evt);
+  if (kind === 'gui') return 'GUI';
+  if (kind === 'uart') return 'UART';
+  return 'MCP';
+}
+
+function getSourceBadgeClass(evt) {
+  const kind = getSourceKind(evt);
+  if (kind === 'gui') return 'bg-[#ECECE6] text-[#4D514B]';
+  if (kind === 'uart') return 'bg-[#E5EFFC] text-[#2F5FA3]';
+  return 'bg-[#FCECE7] text-[#C83D1A]';
+}
+
+function matchesSourceFilter(evt, filter) {
+  if (filter === 'all') return true;
+  if (filter === 'agent' || filter === 'mcp') return getSourceKind(evt) === 'mcp';
+  if (filter === 'gui') return getSourceKind(evt) === 'gui';
+  if (filter === 'uart') return getSourceKind(evt) === 'uart';
+  return true;
 }
 
 function formatTooltip(evt) {
@@ -105,11 +133,10 @@ export function ActivityBody({
     return events.find((e) => e.id === selectedId) ?? events[0] ?? null;
   }, [events, hoveredEvt, selectedId]);
 
-  const consoleEvents = useMemo(() => {
-    if (sourceFilter === 'all') return events;
-    if (sourceFilter === 'agent') return events.filter((e) => !isGuiEvent(e));
-    return events.filter((e) => isGuiEvent(e));
-  }, [events, sourceFilter]);
+  const consoleEvents = useMemo(
+    () => events.filter((e) => matchesSourceFilter(e, sourceFilter)),
+    [events, sourceFilter]
+  );
 
   return (
     <div className="@container flex h-full min-h-0 min-w-0 flex-1 flex-col gap-2.5">
@@ -155,8 +182,9 @@ export function ActivityBody({
               <div className="inline-flex items-center gap-0.5 rounded-full bg-[#EFEFE8]/90 p-0.5">
                 {[
                   { id: 'all', label: 'All' },
-                  { id: 'agent', label: 'AI Agent' },
+                  { id: 'mcp', label: 'MCP' },
                   { id: 'gui', label: 'GUI' },
+                  { id: 'uart', label: 'UART' },
                 ].map((f) => (
                   <button
                     key={f.id}
@@ -263,9 +291,9 @@ export function ActivityBody({
                   </p>
                 </div>
                 <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-[#7A7E76]">
-                  <span className="inline-flex items-center gap-1 rounded-md bg-[#EFEFE8] px-2 py-0.5 text-[#1C1F1B]">
+                  <span className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold ${getSourceBadgeClass(inspected)}`}>
                     {isGuiEvent(inspected) && (
-                      <span className="h-[5px] w-[5px] rounded-full border border-[#1C1F1B]" />
+                      <span className="h-[5px] w-[5px] rounded-full border border-current" />
                     )}
                     {getSourceLabel(inspected)}
                   </span>
@@ -300,8 +328,9 @@ export function ActivityBody({
               <div className="inline-flex items-center gap-1 rounded-full bg-[#EFEFE8]/90 p-0.5">
                 {[
                   { id: 'all', label: 'All' },
-                  { id: 'agent', label: 'AI Agent' },
+                  { id: 'mcp', label: 'MCP' },
                   { id: 'gui', label: 'GUI' },
+                  { id: 'uart', label: 'UART' },
                 ].map((f) => (
                   <button
                     key={f.id}
@@ -343,9 +372,9 @@ export function ActivityBody({
                     <span className="hidden shrink-0 text-[10px] text-[#8B8F87] @sm:inline">
                       {evt.ts}
                     </span>
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded bg-white/85 px-1.5 py-0.5 text-[9.5px] font-medium text-[#5E625B]">
+                    <span className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-semibold ${getSourceBadgeClass(evt)}`}>
                       {gui && (
-                        <span className="h-[5px] w-[5px] rounded-full border border-[#5E625B]" />
+                        <span className="h-[5px] w-[5px] rounded-full border border-current" />
                       )}
                       {getSourceLabel(evt)}
                     </span>

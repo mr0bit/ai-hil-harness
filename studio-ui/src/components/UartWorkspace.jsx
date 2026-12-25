@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Maximize2,
   Minimize2,
   OctagonX,
@@ -7,6 +8,11 @@ import {
   Trash2,
   Unplug,
 } from 'lucide-react';
+
+function isCoarsePointer() {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(pointer: coarse)').matches;
+}
 
 function UartPane({
   port,
@@ -24,16 +30,30 @@ function UartPane({
   hideFocusToggle = false,
 }) {
   const [confirmClear, setConfirmClear] = useState(false);
+  const [killArmed, setKillArmed] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
   const endRef = useRef(null);
   const termRef = useRef(null);
+  const proxyRef = useRef(null);
+  const stickyBottomRef = useRef(true);
+
+  const focusTerminal = () => {
+    if (port.attached && isCoarsePointer() && proxyRef.current) {
+      proxyRef.current.focus({ preventScroll: true });
+    } else {
+      termRef.current?.focus();
+    }
+  };
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    if (stickyBottomRef.current) {
+      endRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }
   }, [port.logs.length, currentLine, port.attached]);
 
   useEffect(() => {
-    if (!confirmClear) return;
+    if (!confirmClear) return undefined;
     const onKey = (e) => {
       if (e.key === 'Escape') setConfirmClear(false);
     };
@@ -41,16 +61,86 @@ function UartPane({
     return () => window.removeEventListener('keydown', onKey);
   }, [confirmClear]);
 
-  // Auto-dismiss clear confirmation when switching ports
+  useEffect(() => {
+    if (!killArmed) return undefined;
+    const t = setTimeout(() => setKillArmed(false), 3500);
+    return () => clearTimeout(t);
+  }, [killArmed]);
+
+  // Auto-dismiss confirmations when switching ports
   useEffect(() => {
     setConfirmClear(false);
+    setKillArmed(false);
+    stickyBottomRef.current = true;
+    setIsScrolledUp(false);
   }, [port.id]);
+
+  const handleScroll = () => {
+    const el = termRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = distance < 36;
+    stickyBottomRef.current = atBottom;
+    setIsScrolledUp(!atBottom);
+  };
+
+  const handleJumpToLive = () => {
+    stickyBottomRef.current = true;
+    setIsScrolledUp(false);
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  };
 
   const handleToggleAttach = () => {
     const nextAttached = !port.attached;
     onToggleAttach(port.id);
     if (nextAttached) {
-      requestAnimationFrame(() => termRef.current?.focus());
+      requestAnimationFrame(() => focusTerminal());
+    }
+  };
+
+  const handleKillClick = () => {
+    if (isCoarsePointer() && !killArmed) {
+      setKillArmed(true);
+      return;
+    }
+    setKillArmed(false);
+    onKillBusy(port.id);
+  };
+
+  const handleProxyInput = (e) => {
+    if (!port.attached) return;
+    const val = e.target.value;
+    if (val.includes('\n')) {
+      const parts = val.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        onCommitLine(port.id, parts[i]);
+      }
+      onChangeLine(port.id, parts[parts.length - 1]);
+    } else {
+      onChangeLine(port.id, val);
+    }
+  };
+
+  const handleAccessoryPaste = async () => {
+    if (!port.attached) return;
+    try {
+      const text = await navigator.clipboard?.readText?.();
+      if (!text) return;
+      const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const lines = normalized.split('\n');
+      if (lines.length === 1) {
+        onChangeLine(port.id, currentLine + lines[0]);
+      } else {
+        const first = currentLine + lines[0];
+        if (first.trim()) onCommitLine(port.id, first);
+        for (let i = 1; i < lines.length - 1; i += 1) {
+          onCommitLine(port.id, lines[i]);
+        }
+        onChangeLine(port.id, lines[lines.length - 1]);
+      }
+      focusTerminal();
+    } catch {
+      focusTerminal();
     }
   };
 
@@ -226,12 +316,25 @@ function UartPane({
 
           <button
             type="button"
-            onClick={() => onKillBusy(port.id)}
+            onClick={handleKillClick}
             title="Force-release port (kill external process holding COM lock, e.g. TeraTerm)"
-            aria-label="Force-release busy port"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-white/60 text-[#7A7E76] transition hover:bg-[#FCECE7] hover:text-[#C83D1A]"
+            aria-label={killArmed ? 'Confirm force-release busy port' : 'Force-release busy port'}
+            className={`inline-flex h-7 items-center justify-center gap-1 rounded-full transition ${
+              killArmed
+                ? 'px-2 text-[10px] font-semibold'
+                : 'w-7 bg-white/60 text-[#7A7E76] hover:bg-[#FCECE7] hover:text-[#C83D1A]'
+            }`}
+            style={
+              killArmed
+                ? {
+                    backgroundColor: 'var(--accent)',
+                    color: '#ffffff',
+                  }
+                : undefined
+            }
           >
-            <OctagonX className="h-3.5 w-3.5" />
+            <OctagonX className="h-3.5 w-3.5 shrink-0" />
+            {killArmed && <span>Confirm</span>}
           </button>
         </div>
       </div>
@@ -279,7 +382,8 @@ function UartPane({
         aria-readonly={!port.attached}
         onFocus={() => setIsFocused(true)}
         onBlur={() => setIsFocused(false)}
-        onClick={() => termRef.current?.focus()}
+        onClick={focusTerminal}
+        onScroll={handleScroll}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
         className={`uart-terminal-viewport @container relative min-h-0 flex-1 overflow-y-auto bg-[#F8F8F3]/90 p-2.5 font-mono text-[11px] leading-[1.6] outline-none transition @md:p-3.5 @md:text-[11.5px] @md:leading-[1.65] ${
@@ -292,6 +396,24 @@ function UartPane({
               : 'cursor-default'
         }`}
       >
+        {/* Invisible proxy textarea for touch soft-keyboard input (zero visible input bar) */}
+        {port.attached && (
+          <textarea
+            ref={proxyRef}
+            value={currentLine}
+            onChange={handleProxyInput}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            onFocus={() => setIsFocused(true)}
+            onBlur={() => setIsFocused(false)}
+            autoCapitalize="off"
+            autoCorrect="off"
+            autoComplete="off"
+            spellCheck={false}
+            aria-label={`${port.name} keyboard input proxy`}
+            className="pointer-events-none fixed left-0 top-0 h-[1px] w-[1px] opacity-0"
+          />
+        )}
         {port.logs.length === 0 && !port.attached ? (
           <div className="text-[#8B8F87]">
             — buffer cleared ({port.baud} 8N1) —
@@ -347,8 +469,25 @@ function UartPane({
           </div>
         )}
 
+        {/* Floating Jump to Live pill when scrolled up */}
+        {isScrolledUp && (
+          <div className="sticky bottom-1.5 flex justify-center pt-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleJumpToLive();
+              }}
+              className="btn-signal inline-flex min-h-[30px] items-center gap-1 rounded-full px-3 py-1 font-sans text-[11px] font-semibold"
+            >
+              <ArrowDown className="h-3 w-3" />
+              <span>Jump to Live</span>
+            </button>
+          </div>
+        )}
+
         {/* Subtle micro-hint in Observer mode (never an input bar!) */}
-        {!port.attached && (
+        {!port.attached && !isScrolledUp && (
           <div className="pointer-events-none sticky bottom-0 flex justify-end pt-1">
             <span className="rounded-full bg-white/80 px-2.5 py-0.5 font-sans text-[10px] font-medium text-[#7A7E76] ring-1 ring-[#1C1F1B]/[0.06]">
               Read-only · Click Connect icon to interact
@@ -356,6 +495,43 @@ function UartPane({
           </div>
         )}
       </div>
+
+      {/* 38px Touch Accessory Bar (shown strictly on coarse pointer / touch devices when attached) */}
+      {port.attached && (
+        <div
+          className="uart-touch-bar hidden h-[38px] shrink-0 items-center gap-1 overflow-x-auto px-2"
+          style={{
+            backgroundColor: 'var(--surface-card)',
+            borderTop: '1px solid var(--border-subtle)',
+          }}
+        >
+          {[
+            { label: 'Ctrl+C', onClick: () => onInterrupt(port.id, currentLine) },
+            { label: 'Tab', onClick: () => onChangeLine(port.id, `${currentLine}  `) },
+            { label: 'Up', onClick: () => onHistoryNav(port.id, 'up') },
+            { label: 'Down', onClick: () => onHistoryNav(port.id, 'down') },
+            { label: 'Enter', onClick: () => onCommitLine(port.id, currentLine) },
+            { label: 'Paste', onClick: handleAccessoryPaste },
+          ].map((key) => (
+            <button
+              key={key.label}
+              type="button"
+              onClick={() => {
+                key.onClick();
+                if (key.label !== 'Paste') focusTerminal();
+              }}
+              className="inline-flex h-[30px] shrink-0 items-center justify-center rounded-lg px-2.5 font-mono text-[11px] font-medium transition active:scale-95"
+              style={{
+                backgroundColor: 'var(--surface-subtle)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--ink-primary)',
+              }}
+            >
+              {key.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -369,12 +545,19 @@ export default function UartWorkspace({
   onCycleEol,
   onKillBusy,
   compact = false,
+  selectedPortId = null,
 }) {
   const [focusedId, setFocusedId] = useState(null);
-  const [activeTabId, setActiveTabId] = useState(ports[0]?.id ?? 'COM9');
+  const [activeTabId, setActiveTabId] = useState(selectedPortId || ports[0]?.id || 'COM9');
   const [lineByPort, setLineByPort] = useState({});
   const [historyByPort, setHistoryByPort] = useState({});
   const [histIdxByPort, setHistIdxByPort] = useState({});
+
+  useEffect(() => {
+    if (selectedPortId) {
+      setActiveTabId(selectedPortId);
+    }
+  }, [selectedPortId]);
 
   const handleChangeLine = (portId, next) => {
     setLineByPort((prev) => ({ ...prev, [portId]: next }));

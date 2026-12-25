@@ -1691,6 +1691,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             }
         }
         ("POST", "/api/uart/attach") => {
+            let t0 = Instant::now();
             let req: PortReq = if body.trim().is_empty() {
                 PortReq::default()
             } else {
@@ -1705,19 +1706,35 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 .baud_rate
                 .unwrap_or_else(|| resolve_baud_for_port(&uarts, &port));
             match state.attach_uart(&port, baud_rate) {
-                Ok(()) => ("200 OK", "application/json", r#"{"ok":true}"#.to_string()),
+                Ok(()) => {
+                    let resp = serde_json::json!({"ok":true,"port":port,"baud_rate":baud_rate});
+                    state.mcp.record_tool_log(
+                        "uart",
+                        "uart_attach",
+                        serde_json::json!({"port": port, "baud_rate": baud_rate}),
+                        t0.elapsed().as_millis() as u64,
+                        true,
+                        resp.clone(),
+                    );
+                    ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
+                }
                 Err(e) => {
                     let msg = e.to_string();
+                    let resp = serde_json::json!({"ok":false,"error":msg});
+                    state.mcp.record_tool_log(
+                        "uart",
+                        "uart_attach",
+                        serde_json::json!({"port": port, "baud_rate": baud_rate}),
+                        t0.elapsed().as_millis() as u64,
+                        false,
+                        resp.clone(),
+                    );
                     let status = if is_port_busy_error(&msg) {
                         "409 Conflict"
                     } else {
                         "500 Internal Server Error"
                     };
-                    (
-                        status,
-                        "application/json",
-                        serde_json::json!({"ok":false,"error":msg}).to_string(),
-                    )
+                    (status, "application/json", resp.to_string())
                 }
             }
         }
@@ -1838,6 +1855,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             (status, "application/json", resp_val.to_string())
         }
         ("POST", "/api/uart/yield") => {
+            let t0 = Instant::now();
             let req: PortReq = if body.trim().is_empty() {
                 PortReq::default()
             } else {
@@ -1849,6 +1867,15 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or_else(|| resolve_boot_uart_port(&uarts));
             state.yield_uart(&port);
+            let resp = serde_json::json!({"ok":true,"port":port});
+            state.mcp.record_tool_log(
+                "uart",
+                "uart_yield",
+                serde_json::json!({"port": port}),
+                t0.elapsed().as_millis() as u64,
+                true,
+                resp,
+            );
             ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
         }
         ("POST", "/api/uart/yield-all") => {
@@ -1856,6 +1883,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
         }
         ("POST", "/api/uart/tx") => {
+            let t0 = Instant::now();
             let req: UartTxReq = match serde_json::from_str(&body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1868,20 +1896,41 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     .await;
                 }
             };
+            let params = serde_json::json!({
+                "port": req.port,
+                "data": req.data,
+                "eol": req.eol,
+                "raw": req.raw,
+            });
             match state.tx_uart(&req.port, &req.data, &req.eol, req.raw) {
-                Ok(bytes) => (
-                    "200 OK",
-                    "application/json",
-                    serde_json::json!({"ok":true,"bytes":bytes}).to_string(),
-                ),
-                Err(e) => (
-                    "409 Conflict",
-                    "application/json",
-                    serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
-                ),
+                Ok(bytes) => {
+                    let resp = serde_json::json!({"ok":true,"bytes":bytes});
+                    state.mcp.record_tool_log(
+                        "uart",
+                        "uart_tx",
+                        params,
+                        t0.elapsed().as_millis() as u64,
+                        true,
+                        resp.clone(),
+                    );
+                    ("200 OK", "application/json", resp.to_string())
+                }
+                Err(e) => {
+                    let resp = serde_json::json!({"ok":false,"error":e.to_string()});
+                    state.mcp.record_tool_log(
+                        "uart",
+                        "uart_tx",
+                        params,
+                        t0.elapsed().as_millis() as u64,
+                        false,
+                        resp.clone(),
+                    );
+                    ("409 Conflict", "application/json", resp.to_string())
+                }
             }
         }
         ("POST", "/api/uart/clear") => {
+            let t0 = Instant::now();
             let req: UartClearReq = match serde_json::from_str(&body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1895,6 +1944,15 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 }
             };
             state.clear_uart(&req.port);
+            let resp = serde_json::json!({"ok":true,"port":req.port});
+            state.mcp.record_tool_log(
+                "uart",
+                "uart_clear",
+                serde_json::json!({"port": req.port}),
+                t0.elapsed().as_millis() as u64,
+                true,
+                resp,
+            );
             ("200 OK", "application/json", r#"{"ok":true}"#.to_string())
         }
         ("POST", "/api/tool") => {

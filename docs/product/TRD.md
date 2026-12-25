@@ -247,8 +247,9 @@ reset_chain:
 
 ## 5. MCP Server & Digital Twin GUI Contracts
 
-### 5.1 MCP Interface (`hil-mcp`)
-- **Transports:** `stdio` (single-agent launch) and `streamable-http` (`127.0.0.1:7420/mcp` via `ai-hil daemon` so multiple CLI agents share per-board hardware locks).
+### 5.1 MCP Interface (`hil-mcp`) & Unified Activity Log
+- **Transports:** `stdio` (single-agent launch) and a single `POST /mcp` JSON-RPC (`streamable-http`) endpoint via `ai-hil serve` (default `127.0.0.1:17420`, or `--bind 0.0.0.0:7420` for LAN access from phones/tablets) so external scripts and multiple agents share per-board hardware locks.
+- **Unified Activity Observability:** `crates/hil-cli/src/server.rs` records `/mcp` (`source: "mcp-http"`), `/api/tool` and `/api/uart/force-kill` (`source: "gui"`), and `/api/uart/attach`, `/api/uart/yield`, `/api/uart/tx`, `/api/uart/clear` (`source: "uart"`) into `tool_logs`. Studio surfaces (`ActivityDrawer.jsx`, `TimelineWorkspace.jsx`) render these with `MCP`, `GUI`, and `UART` badges and filter pills.
 - **Tools & Resources:**
   - `reset_target(board_id, mode="auto", plugin_id=None)` -> `{ status, plugin_used, reset_kind, duration_ms, observer_tail }` (`mode`: `auto | warm | cold`)
   - `get_observer_status(board_id)` -> Current boot/liveness state from the active `ObserverPlugin`
@@ -257,6 +258,7 @@ reset_chain:
   - `diagnose_setup(board_id)` -> USB/COM enumeration, plugin health checks, and AI-ready diagnostic report
   - `hil://boards/{board_id}/status` -> Live JSON telemetry (`active_probe`, `active_observer`, `last_reset_plugin`, `last_reset_kind`, `boot_stage`)
 
-### 5.2 Real-Time Digital Twin Telemetry (`Tauri v2` + `Leptos` WASM)
-- `hil-core` emits `TelemetryEvent` variants (`PluginInvoked`, `ObserverEvent`, `ResetTriggered`, `RailStateUpdated`) over `tokio::sync::broadcast`.
-- Tauri forwards events via `app_handle.emit("hil://telemetry", &event)` into **Leptos WASM** fine-grained signals (`RwSignal<BoardVisualState>`), animating 2D orthographic PCB power rails, observer activity, and reset propagation paths at `>= 30 FPS`.
+### 5.2 Embedded Responsive Studio UI (`studio-ui/`)
+- Production React 18 + Tailwind v4 frontend built into `studio-ui/dist/` and embedded into `ai-hil.exe` via `include_str!`.
+- Uses `useViewportMode.js` to select desktop (`>=1024px`, recursive split tree + floating windows), tablet (`768px–1023px`, `TabletShell.jsx` 2-pane split with `18px` touch separators), or mobile (`<768px`, `MobileShell.jsx` + `BenchMobileView.jsx` safe-area shell with 5-slot bottom tab bar and touch ergonomics). `dockTree` `localStorage` persistence writes are gated strictly to `desktop` mode.
+- Polls `/api/status` (`200 ms` active / `800 ms` idle) and streams UART TX/RX over `/ws/uart`, allowing LAN observation via `ai-hil serve --bind 0.0.0.0:7420`.

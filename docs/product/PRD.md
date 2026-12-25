@@ -86,8 +86,8 @@ flowchart LR
 
 ### FR-4: Consumer Interfaces (CLI/TUI + Digital Twin GUI + MCP)
 - **FR-4.1 Guided Setup TUI (`ai-hil setup`):** Interactive terminal wizard detecting USB/COM devices, verifying serial permissions, scanning probes, and streaming AI troubleshooting guidance.
-- **FR-4.2 2D Orthographic Hardware Digital Twin GUI (`ai-hil gui`):** Live interactive PCB visualization displaying real-time power rail states, plugin activity pulses, reset-tier animations, and manual reset controls.
-- **FR-4.3 MCP Server (`ai-hil mcp`):** Exposes `reset_target`, `get_observer_status`, `read_observer_log`, `release_resource` / `acquire_resource`, `diagnose_setup`, and `hil://boards/{id}/status` over `stdio` and `streamable-http` with per-board mutual exclusion locks.
+- **FR-4.2 Hardware Digital Twin GUI (`studio-ui/` embedded in `ai-hil serve`):** Live interactive PCB visualization with responsive shells for desktop (`>=1024px`), tablet (`768px–1023px`, `TabletShell.jsx`), and mobile (`<768px`, `MobileShell.jsx` + `BenchMobileView.jsx`) using `useViewportMode.js`, desktop-only `dockTree` persistence, touch-safe 2-tap guards, and LAN observation via `ai-hil serve --bind 0.0.0.0:7420`.
+- **FR-4.3 MCP Server & Unified Observability (`ai-hil mcp` / `POST /mcp`):** Exposes `reset_target`, `boot_usb_dfu`, `read_uart`, `write_uart`, `diagnose_setup`, and logic tools over `stdio` and a single `POST /mcp` JSON-RPC (`streamable-http`) endpoint with per-board mutual exclusion locks. Studio's `ActivityDrawer` and `TimelineWorkspace` unify `/mcp` (`MCP`), `/api/tool` (`GUI`), and `/api/uart/*` (`UART`) events from `tool_logs` with source badges and filter pills.
 
 ---
 

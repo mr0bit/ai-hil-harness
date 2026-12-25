@@ -22,6 +22,7 @@ import {
 import TopBar from './components/TopBar';
 import BenchTwin from './components/BenchTwin';
 import BenchTwinCanvas from './components/BenchTwinCanvas';
+import BenchMobileView from './components/BenchMobileView';
 import BootStudio from './components/BootStudio';
 import UartWorkspace from './components/UartWorkspace';
 import LogicWorkspace from './components/LogicWorkspace';
@@ -30,6 +31,9 @@ import FloatingWindow from './components/FloatingWindow';
 import ActivityDrawer, { ActivityBody } from './components/ActivityDrawer';
 import CommandPalette from './components/CommandPalette';
 import SettingsSidebar from './components/SettingsSidebar';
+import MobileShell from './components/MobileShell';
+import TabletShell from './components/TabletShell';
+import useViewportMode from './hooks/useViewportMode';
 import {
   DEFAULT_THEME,
   THEME_MAP,
@@ -197,6 +201,9 @@ function sameDropTarget(a, b) {
 }
 
 export default function App() {
+  const { mode: viewportMode, isPortrait } = useViewportMode();
+  const [mobileTab, setMobileTab] = useState('bench');
+  const [selectedUartPort, setSelectedUartPort] = useState(null);
   const [boardInfo, setBoardInfo] = useState(DEFAULT_BOARD_INFO);
   const [mcpEndpoint, setMcpEndpoint] = useState(
     `${window.location.origin}/mcp`
@@ -331,6 +338,7 @@ export default function App() {
   });
 
   useEffect(() => {
+    if (viewportMode !== 'desktop') return;
     try {
       if (dockTree) {
         window.localStorage.setItem(DOCK_TREE_KEY, JSON.stringify(dockTree));
@@ -338,7 +346,7 @@ export default function App() {
     } catch {
       // ignore storage errors
     }
-  }, [dockTree]);
+  }, [dockTree, viewportMode]);
 
   const eventCounterRef = useRef(200);
   const toastTimerRef = useRef(null);
@@ -1911,6 +1919,182 @@ export default function App() {
       .filter((id) => minimizedPinned[id])
       .map((id) => ({ id, kind: 'pinned' })),
   ];
+
+  const renderCompactWidget = (wid) => {
+    if (wid === 'bench' && viewportMode === 'mobile') {
+      return (
+        <BenchMobileView
+          boardInfo={boardInfo}
+          ports={ports}
+          activeSignal={activeSignal}
+          activeCores={activeCores}
+          dfuState={dfuState}
+          helloState={helloState}
+          confirmColdReset={confirmColdReset}
+          onTriggerPin={triggerReset}
+          onInspectBlock={handleInspectBlock}
+          onSelectPort={(portId) => {
+            setSelectedUartPort(portId);
+            setMobileTab('uart');
+          }}
+        />
+      );
+    }
+    if (wid === 'uart') {
+      return (
+        <UartWorkspace
+          compact
+          ports={ports}
+          selectedPortId={selectedUartPort}
+          onToggleAttach={handleToggleAttach}
+          onSendCommand={handleSendCommand}
+          onInterrupt={handleInterruptPort}
+          onClear={handleClearPort}
+          onCycleEol={handleCycleEol}
+          onKillBusy={handleKillBusy}
+        />
+      );
+    }
+    if (wid === 'activity') {
+      return (
+        <ActivityBody
+          events={events}
+          mode={drawerMode}
+          onSetMode={setDrawerMode}
+          showHeader
+          onDockToBar={undefined}
+        />
+      );
+    }
+    const meta = widgetMeta[wid];
+    return meta ? meta.render(true) : null;
+  };
+
+  if (viewportMode === 'mobile') {
+    return (
+      <>
+        <MobileShell
+          activeTab={mobileTab}
+          onSelectTab={setMobileTab}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          attachedCount={attachedCount}
+          dfuState={dfuState}
+          helloState={helloState}
+          activeSignal={activeSignal}
+          boardInfo={boardInfo}
+          renderView={renderCompactWidget}
+        />
+
+        {settingsOpen && (
+          <SettingsSidebar
+            open={settingsOpen}
+            pinned={false}
+            themeId={themeId}
+            compactMode={compactMode}
+            zoom={zoom}
+            confirmColdReset={confirmColdReset}
+            floatingCount={0}
+            onTogglePin={() => {}}
+            onClose={() => setSettingsOpen(false)}
+            onSelectTheme={handleSelectTheme}
+            onResetLayout={handleResetLayout}
+            onCloseFloating={handleCloseFloating}
+            onToggleCompactMode={handleToggleCompactMode}
+            onToggleConfirmColdReset={setConfirmColdReset}
+            onZoomIn={handleZoomIn}
+            onZoomOut={handleZoomOut}
+            onZoomReset={handleZoomReset}
+          />
+        )}
+
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          commands={commands}
+        />
+
+        {toast && (
+          <div
+            role="status"
+            className="liquid-glass fixed bottom-[76px] left-1/2 z-[110] inline-flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-full px-4 py-2 text-[12px] font-medium animate-fade-in"
+            style={{ color: 'var(--ink-primary)' }}
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: 'var(--ok-ink)' }} />
+            <span className="truncate">{toast}</span>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  if (viewportMode === 'tablet') {
+    return (
+      <div
+        className="flowos-canvas flex h-[100dvh] w-full flex-col overflow-hidden overscroll-none"
+        style={{ color: 'var(--ink-primary)' }}
+      >
+        <TopBar
+          boardInfo={boardInfo}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onCopyMcp={handleCopyMcp}
+          onOpenWindow={() => {}}
+          attachedCount={attachedCount}
+          onYieldAll={handleYieldAll}
+          settingsOpen={settingsOpen}
+          settingsPinned={false}
+          onToggleSettings={() => setSettingsOpen((o) => !o)}
+        />
+
+        <div className="flex min-h-0 w-full flex-1 flex-col px-3 pb-3 pt-2">
+          <TabletShell
+            isPortrait={isPortrait}
+            attachedCount={attachedCount}
+            renderWidget={renderCompactWidget}
+          />
+        </div>
+
+        {settingsOpen && (
+          <SettingsSidebar
+            open={settingsOpen}
+            pinned={false}
+            themeId={themeId}
+            compactMode={compactMode}
+            zoom={zoom}
+            confirmColdReset={confirmColdReset}
+            floatingCount={0}
+            onTogglePin={() => {}}
+            onClose={() => setSettingsOpen(false)}
+            onSelectTheme={handleSelectTheme}
+            onResetLayout={handleResetLayout}
+            onCloseFloating={handleCloseFloating}
+            onToggleCompactMode={handleToggleCompactMode}
+            onToggleConfirmColdReset={setConfirmColdReset}
+            onZoomIn={handleZoomIn}
+            onZoomOut={handleZoomOut}
+            onZoomReset={handleZoomReset}
+          />
+        )}
+
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          commands={commands}
+        />
+
+        {toast && (
+          <div
+            role="status"
+            className="liquid-glass fixed bottom-5 right-5 z-[110] inline-flex items-center gap-2 rounded-full px-4 py-2 text-[12px] font-medium animate-fade-in"
+            style={{ color: 'var(--ink-primary)' }}
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: 'var(--ok-ink)' }} />
+            <span>{toast}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div

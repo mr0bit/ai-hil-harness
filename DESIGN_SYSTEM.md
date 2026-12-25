@@ -93,10 +93,22 @@ All UI colors live in CSS custom properties scoped to `[data-theme="<id>"]` (`sr
   - `Zoom` stepper (`Ctrl+` / `Ctrl-` / `Ctrl+0`, range `70%–150%`, `ai-hil:ui-zoom`) with **zoom-scaled drag math** so floating drags track the pointer 1:1 at every zoom level
   - `Reset Bench Layout` action
   - Keyboard shortcuts reference
-- **`MCP Activity` Bottom Dock Bar:**
+- **`MCP Activity` Bottom Dock Bar & Unified Observability:**
   - Automatically hides when the `activity` widget is pinned or floating.
   - Timeline bars use **one color meaning only: Status** — `#157A3D` (OK), `#D96A10` (Slow/Live, taller), `#C82829` (Error, tallest) — paired with an inline legend.
   - Calls initiated from the **GUI** (rather than an external MCP agent) carry a **hollow white dot cap** marker.
+  - Both `ActivityDrawer` and `TimelineWorkspace` display unified activity from `server.rs` (`tool_logs`) with distinct **`MCP`** (`mcp-http`), **`GUI`** (`gui`), and **`UART`** (`uart`) source badges and filter pills (`All`, `MCP`, `GUI`, `UART`).
+
+### Responsive Breakpoints & Mobile / Tablet Shells (`useViewportMode.js`)
+- **Viewport Mode Gate:** `studio-ui/src/hooks/useViewportMode.js` uses `matchMedia('(max-width: 767px)')` and `(max-width: 1023px)` to return `'mobile' | 'tablet' | 'desktop'`. `dockTree` `localStorage` persistence writes are strictly gated to `viewportMode === 'desktop'` so smaller screens never overwrite the saved desktop layout.
+- **Mobile (`<768px` — `MobileShell.jsx`):** `h-[100dvh] overflow-hidden overscroll-none` shell bypassing `react-resizable-panels` and `FloatingWindow`. Includes a `56px` safe-area TopBar (preserving the `44×44px` logo + wordmark, with icon-only `44×44px` Command Palette & Settings triggers), a `40px` pinned live status strip (showing `Doto` `%` only when actively running), a single active view, and a `56px` 5-slot bottom tab bar (`Boot`, `UART`, `Bench`, `MCP`, `Tools` slide-up sheet for `Logic` & `XDS110`). Zero `backdrop-filter` on the bottom nav, status strip, or static cards (`blur(8px)` strictly on slide-up/over sheets).
+- **Tablet (`768px–1023px` — `TabletShell.jsx`):** Simplified 2-pane `react-resizable-panels` split (`Bench/Boot` + `UART`; horizontal in landscape, vertical in portrait) with `18px` touch hit-areas over `.flowos-sep-pill` and compact switcher pills for `Logic`, `XDS110`, and `MCP`. No free-floating windows.
+- **Touch Ergonomics:**
+  - Minimum `44×44px` touch targets on `<768px` for primary header/nav/UART controls.
+  - Inline 2-tap **Arm → Confirm** guard on destructive actions (**Cold PORz**, **Kill Busy** under `@media (pointer: coarse)`, and **UART Clear**).
+  - **`BenchMobileView.jsx`:** Aspect-locked authentic PCB SVG (`max-h-[240px]`, zero theme tinting) stacked above `min-h-[76px]` Warm/Cold tiles and tappable UART port rows.
+  - **`BootStudio`:** Reorders narrow/mobile layout so Mode Toggle, 4-Stage Pipeline, and `.btn-signal` CTA (`h-12`) sit above `Artifact Directory` (`text-[16px] md:text-[11.5px]`) and `Pre-Boot Reset Mode`.
+  - **`UartWorkspace`:** Keeps direct-focus PTY (no `<input>` + `Send` bar) with an invisible proxy `<textarea>` (`autoCapitalize="off" autoCorrect="off" spellCheck={false}`), a `38px` Touch Accessory Bar (`Ctrl+C`, `Tab`, `Up`, `Down`, `Enter`, `Paste`) under `@media (pointer: coarse)`, timestamps hidden `<448px`, and a floating `Jump to Live` pill on upward scroll.
 
 ---
 
@@ -157,7 +169,7 @@ Mapping from the archived mockup modules in `design/studio-mockup/src/components
 | **`UartWorkspace`** | `GET /ws/uart?port=<p>&since=<s>`, `POST /api/uart/attach`, `POST /api/uart/tx`, `POST /api/uart/clear`, `POST /api/uart/yield`, `POST /api/uart/yield-all`, `POST /api/uart/force-kill` | Direct PTY WebSocket stream + attach/disconnect (`Plug`/`Unplug`), inline clear confirm, Force-Release (`Kill Busy`). |
 | **`LogicWorkspace`** | `GET /api/logic/status`, `POST /api/logic/capture`, `POST /api/logic/stop`, `POST /api/logic/burst`, `GET /api/logic/i2c`, `POST /api/logic/i2c`, `GET /api/logic/waveform` | Capture control, burst mode, I2C decode table, waveform samples. |
 | **`Xds110Panel`** / `RailsCard` | `GET /api/status`, `POST /api/tool` | Probe serial, target voltage rails, and direct tool invocations. |
-| **`ActivityDrawer`** / `TimelineWorkspace` | `POST /mcp`, `POST /api/tool` | MCP endpoint (`Copy JSON` pill points to `/mcp`) + live status-colored timeline (with hollow white dot cap for GUI-originated calls). |
+| **`ActivityDrawer`** / `TimelineWorkspace` | `POST /mcp`, `POST /api/tool`, `POST /api/uart/*` | Single `POST /mcp` JSON-RPC endpoint (`Copy JSON` pill points to `/mcp`) + unified live activity log recording `mcp-http` (`MCP`), `gui` (`GUI`), and `uart` (`UART`: `attach`, `yield`, `tx`, `clear`) with status-colored timeline bars and hollow white dot caps for GUI-originated calls. |
 
 ---
 
