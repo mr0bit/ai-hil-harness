@@ -2,14 +2,43 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout, Instant};
 
-const STAGES: [(&str, &str); 3] = [
+pub const STAGES: [(&str, &str); 3] = [
     ("bootloader", "tiboot3.bin"),
     ("tispl.bin", "tispl.bin"),
     ("u-boot.img", "u-boot.img"),
 ];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DfuBootStatus {
+    pub active: bool,
+    pub stage: usize,
+    #[serde(default)]
+    pub stage_name: String,
+    pub message: String,
+    pub failed: bool,
+    #[serde(default)]
+    pub image_directory: Option<String>,
+    #[serde(default)]
+    pub uart_port: Option<String>,
+    #[serde(default)]
+    pub prompt_verified: bool,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DfuTargetInfo {
+    pub id: String,
+    pub device: String,
+    pub config: String,
+    pub interface: String,
+    pub path: String,
+    pub name: String,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Target<'a> {
@@ -19,6 +48,28 @@ struct Target<'a> {
     interface: &'a str,
     path: &'a str,
     name: &'a str,
+}
+
+impl<'a> Target<'a> {
+    fn to_info(&self) -> DfuTargetInfo {
+        DfuTargetInfo {
+            id: self.id.to_owned(),
+            device: self.device.to_owned(),
+            config: self.config.to_owned(),
+            interface: self.interface.to_owned(),
+            path: self.path.to_owned(),
+            name: self.name.to_owned(),
+        }
+    }
+}
+
+pub fn stage_name_for(stage_1based: usize) -> &'static str {
+    match stage_1based {
+        1 => STAGES[0].1,
+        2 => STAGES[1].1,
+        3 => STAGES[2].1,
+        _ => "",
+    }
 }
 
 fn targets(listing: &str) -> impl Iterator<Item = Target<'_>> {
@@ -49,12 +100,29 @@ fn targets(listing: &str) -> impl Iterator<Item = Target<'_>> {
     })
 }
 
-fn tool() -> Result<PathBuf> {
+pub fn tool() -> Result<PathBuf> {
     let relative = Path::new("texas-instruments/tools/dfu-util/dfu-util.exe");
-    let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(relative);
-    for candidate in [relative.to_path_buf(), bundled] {
+    let mut candidates = Vec::new();
+    if let Ok(env_path) = std::env::var("AI_HIL_DFU_UTIL") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("dfu-util.exe"));
+            candidates.push(dir.join("dfu-util/dfu-util.exe"));
+            candidates.push(dir.join(relative));
+        }
+    }
+    candidates.push(relative.to_path_buf());
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(relative),
+    );
+    for candidate in candidates {
         if candidate.is_file() {
             return candidate.canonicalize().context("Resolve bundled dfu-util");
         }
@@ -94,11 +162,16 @@ async fn dfu(exe: &Path, args: &[&str], duration: Duration, rom_download: bool) 
     Ok(stdout.into_owned())
 }
 
-pub async fn boot(directory: &Path, progress: impl Fn(usize, String)) -> Result<()> {
+pub async fn probe_targets() -> Result<Vec<DfuTargetInfo>> {
     if !cfg!(windows) {
-        bail!("This USB DFU action requires Windows");
+        bail!("USB DFU target probing requires Windows");
     }
     let exe = tool()?;
+    let listing = dfu(&exe, &["-l"], Duration::from_secs(4), false).await?;
+    Ok(targets(&listing).map(|t| t.to_info()).collect())
+}
+
+pub fn validate_image_directory(directory: &Path) -> Result<Vec<PathBuf>> {
     let directory = directory
         .canonicalize()
         .context("Open the selected firmware folder")?;
@@ -113,6 +186,15 @@ pub async fn boot(directory: &Path, progress: impl Fn(usize, String)) -> Result<
         }
         images.push(image);
     }
+    Ok(images)
+}
+
+pub async fn boot(directory: &Path, progress: impl Fn(usize, String)) -> Result<()> {
+    if !cfg!(windows) {
+        bail!("This USB DFU action requires Windows");
+    }
+    let exe = tool()?;
+    let images = validate_image_directory(directory)?;
 
     let mut usb_path = String::new();
     let mut previous_ubo = None;
@@ -196,7 +278,7 @@ pub async fn boot(directory: &Path, progress: impl Fn(usize, String)) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{rom_handoff, targets};
+    use super::{rom_handoff, stage_name_for, targets, validate_image_directory};
 
     #[test]
     fn accepts_pipe_error_only_after_completed_rom_download() {
@@ -220,5 +302,32 @@ mod tests {
         assert_eq!(entries[0].path, "1-2.3");
         assert_eq!(entries[0].name, "bootloader");
         assert_eq!(entries[1].name, "SocId");
+    }
+
+    #[test]
+    fn maps_stage_names() {
+        assert_eq!(stage_name_for(0), "");
+        assert_eq!(stage_name_for(1), "tiboot3.bin");
+        assert_eq!(stage_name_for(2), "tispl.bin");
+        assert_eq!(stage_name_for(3), "u-boot.img");
+        assert_eq!(stage_name_for(4), "");
+    }
+
+    #[test]
+    fn validate_image_directory_checks_all_three_files() {
+        let dir = std::env::temp_dir().join(format!("ai-hil-dfu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_image_directory(&dir).is_err());
+
+        std::fs::write(dir.join("tiboot3.bin"), b"1").unwrap();
+        std::fs::write(dir.join("tispl.bin"), b"2").unwrap();
+        std::fs::write(dir.join("u-boot.img"), b"").unwrap();
+        assert!(validate_image_directory(&dir).is_err());
+
+        std::fs::write(dir.join("u-boot.img"), b"3").unwrap();
+        let images = validate_image_directory(&dir).unwrap();
+        assert_eq!(images.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

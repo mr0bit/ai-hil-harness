@@ -5,14 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-#[path = "usb_dfu.rs"]
-mod usb_dfu;
-
 use anyhow::Result;
+use hil_core::usb_dfu::{self, DfuBootStatus};
 use hil_core::{PluginRegistry, ResetOrchestrator};
 use hil_mcp::{find_uart_busy_processes, force_kill_pid, BusyProcessInfo, McpServer};
 use hil_plugins::reset::firmata;
-use hil_proto::{BoardProfile, ResetKind, UartConfig};
+use hil_proto::{BoardProfile, UartConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -454,114 +452,148 @@ struct AppState {
     logic_busy: Mutex<()>,
     attached_uarts: StdMutex<HashMap<String, AttachedUart>>,
     boot_pipeline: StdMutex<BootPipelineState>,
-    dfu_boot: StdMutex<DfuBootStatus>,
     auto_burst: StdMutex<AutoBurstState>,
-}
-
-#[derive(Default, Serialize)]
-struct DfuBootStatus {
-    active: bool,
-    stage: usize,
-    message: String,
-    failed: bool,
 }
 
 #[derive(Deserialize)]
 struct DfuBootRequest {
     image_directory: PathBuf,
+    #[serde(default = "default_dfu_reset_mode")]
+    reset_mode: String,
+    #[serde(default = "default_true")]
+    verify_prompt: bool,
+    #[serde(default = "default_dfu_prompt_timeout_s")]
+    prompt_timeout_s: u64,
+}
+
+fn default_dfu_reset_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dfu_prompt_timeout_s() -> u64 {
+    12
 }
 
 async fn run_dfu_boot(state: Arc<AppState>, request: DfuBootRequest) {
     let _hardware = state.busy.lock().await;
+    let started = Instant::now();
     let uarts = resolve_uarts(&state.mcp.profile);
     let uart = resolve_main_uart(&uarts);
+    let uart_port = uart.map(|u| u.port.clone());
     let baseline = uart.and_then(|uart| {
         state.attach_uart(&uart.port, uart.baud_rate).ok()?;
-        state.attached_streams_snapshot().get(&uart.port).map(|snapshot| snapshot.seq)
+        state
+            .attached_streams_snapshot()
+            .get(&uart.port)
+            .map(|snapshot| snapshot.seq)
     });
 
-    let reset_mode = {
-        let has_cold = state
-            .mcp
-            .profile
-            .reset_chain
-            .iter()
-            .any(|s| s.plugin == "firmata" && s.enabled && s.kind == ResetKind::Cold);
-        let has_warm = state
-            .mcp
-            .profile
-            .reset_chain
-            .iter()
-            .any(|s| s.plugin == "firmata" && s.enabled && s.kind == ResetKind::Warm);
-        if has_cold {
-            Some("cold")
-        } else if has_warm {
-            Some("warm")
-        } else {
-            None
-        }
+    state.mcp.update_dfu_boot_status(|status| {
+        status.uart_port = uart_port.clone();
+        status.image_directory = Some(request.image_directory.to_string_lossy().into_owned());
+        status.prompt_verified = false;
+        status.elapsed_ms = None;
+    });
+
+    let reset_mode = match request.reset_mode.as_str() {
+        "none" => None,
+        "cold" => Some("cold"),
+        "warm" => Some("warm"),
+        _ => state.mcp.resolve_auto_dfu_reset_mode(),
     };
 
     if let Some(mode) = reset_mode {
-        if let Ok(mut status) = state.dfu_boot.lock() {
+        state.mcp.update_dfu_boot_status(|status| {
             status.message = format!("Resetting target via Firmata ({mode})");
-        }
+        });
         if let Err(error) = state
             .mcp
             .invoke_tool_logged("gui", "reset_target", &serde_json::json!({ "mode": mode }))
             .await
         {
-            if let Ok(mut status) = state.dfu_boot.lock() {
+            let elapsed = started.elapsed().as_millis() as u64;
+            state.mcp.update_dfu_boot_status(|status| {
                 status.active = false;
                 status.failed = true;
                 status.message = format!("Firmata {mode} reset failed: {error:#}");
-            }
+                status.elapsed_ms = Some(elapsed);
+            });
             return;
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
 
     let transfers = usb_dfu::boot(&request.image_directory, |stage, message| {
-        if let Ok(mut status) = state.dfu_boot.lock() {
-            status.stage = stage + 1;
+        let s1 = stage + 1;
+        state.mcp.update_dfu_boot_status(|status| {
+            status.stage = s1;
+            status.stage_name = usb_dfu::stage_name_for(s1).to_string();
             status.message = message;
-        }
-    }).await;
+        });
+    })
+    .await;
 
-    let result = match (transfers, uart, baseline) {
-        (Err(error), _, _) => Err(error),
-        (Ok(()), Some(uart), Some(baseline)) => {
-            if let Ok(mut status) = state.dfu_boot.lock() {
-                status.message = format!("Transfers complete. Waiting for the U-Boot prompt on {}", uart.port);
-            }
-            let deadline = Instant::now() + Duration::from_secs(12);
+    let mut prompt_verified = false;
+    let result = match (transfers, request.verify_prompt, uart, baseline) {
+        (Err(error), _, _, _) => Err(error),
+        (Ok(()), false, _, _) => Ok("All three DFU transfers completed (prompt verification skipped)".to_string()),
+        (Ok(()), true, Some(uart), Some(baseline)) => {
+            state.mcp.update_dfu_boot_status(|status| {
+                status.message = format!(
+                    "Transfers complete. Waiting for the U-Boot prompt on {}",
+                    uart.port
+                );
+            });
+            let deadline = Instant::now() + Duration::from_secs(request.prompt_timeout_s.max(1));
             let mut interrupted = false;
             loop {
                 let snapshots = state.attached_streams_snapshot();
                 if let Some(snapshot) = snapshots.get(&uart.port) {
-                    let fresh: String = snapshot.chunks.iter()
+                    let fresh: String = snapshot
+                        .chunks
+                        .iter()
                         .filter(|chunk| chunk.seq > baseline)
-                        .map(|chunk| chunk.text.as_str()).collect();
+                        .map(|chunk| chunk.text.as_str())
+                        .collect();
                     if fresh.lines().any(|line| line.trim_start().starts_with("=>")) {
+                        prompt_verified = true;
                         break Ok(format!("U-Boot prompt verified on {}", uart.port));
                     }
-                    if !interrupted && (fresh.contains("Hit any key") || fresh.contains("stop autoboot")) {
+                    if !interrupted
+                        && (fresh.contains("Hit any key") || fresh.contains("stop autoboot"))
+                    {
                         interrupted = state.tx_uart(&uart.port, " ", "", true).is_ok();
                     }
                 }
                 if Instant::now() >= deadline {
-                    break Err(anyhow::anyhow!("All three DFU transfers completed, but no U-Boot prompt appeared on {}. Check the main UART log and board boot output", uart.port));
+                    break Err(anyhow::anyhow!(
+                        "All three DFU transfers completed, but no U-Boot prompt appeared on {}. Check the main UART log and board boot output",
+                        uart.port
+                    ));
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        (Ok(()), _, _) => Err(anyhow::anyhow!("All three DFU transfers completed. Attach the main UART to verify the U-Boot prompt")),
+        (Ok(()), true, _, _) => Err(anyhow::anyhow!(
+            "All three DFU transfers completed. Attach the main UART to verify the U-Boot prompt"
+        )),
     };
-    if let Ok(mut status) = state.dfu_boot.lock() {
+    let elapsed = started.elapsed().as_millis() as u64;
+    state.mcp.update_dfu_boot_status(|status| {
         status.active = false;
         status.failed = result.is_err();
+        status.prompt_verified = prompt_verified;
+        status.elapsed_ms = Some(elapsed);
+        if result.is_ok() {
+            status.stage = 3;
+            status.stage_name = usb_dfu::stage_name_for(3).to_string();
+        }
         status.message = result.unwrap_or_else(|error| format!("{error:#}"));
-    }
+    });
 }
 
 #[derive(Deserialize)]
@@ -1328,7 +1360,6 @@ pub async fn run_server_with_profile(
         logic_busy: Mutex::new(()),
         attached_uarts: StdMutex::new(HashMap::new()),
         boot_pipeline: StdMutex::new(initial_bp),
-        dfu_boot: StdMutex::new(DfuBootStatus::default()),
         auto_burst: StdMutex::new(AutoBurstState::default()),
     });
 
@@ -1468,7 +1499,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                 "attached_uarts": state.attached_snapshot(),
                 "uart_streams": state.attached_streams_snapshot(),
                 "boot_pipeline": boot_pipeline,
-                "dfu_boot": *state.dfu_boot.lock().unwrap(),
+                "dfu_boot": state.mcp.dfu_boot_status(),
             });
             ("200 OK", "application/json", json.to_string())
         }
@@ -1482,14 +1513,16 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
             };
             let started = {
                 let uart_boot = state.boot_pipeline.lock().unwrap();
-                let mut dfu_boot = state.dfu_boot.lock().unwrap();
-                if uart_boot.active || dfu_boot.active {
+                let dfu_active = state.mcp.dfu_boot_status().active;
+                if uart_boot.active || dfu_active {
                     false
                 } else {
-                    *dfu_boot = DfuBootStatus {
-                        active: true, message: "Checking firmware files".to_string(),
+                    state.mcp.set_dfu_boot_status(DfuBootStatus {
+                        active: true,
+                        message: "Checking firmware files".to_string(),
+                        image_directory: Some(request.image_directory.to_string_lossy().into_owned()),
                         ..Default::default()
-                    };
+                    });
                     true
                 }
             };
@@ -1523,7 +1556,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<AppState>) -> Result<()> 
                     )
                     .await;
                 };
-                if bp.active || state.dfu_boot.lock().unwrap().active {
+                if bp.active || state.mcp.dfu_boot_status().active {
                     true
                 } else {
                     *bp = BootPipelineState {
@@ -2791,18 +2824,32 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <div class="win-body" style="padding:0;display:flex;flex-direction:column;">
     <div id="twinSection" class="esd-mat">
       <div id="bootPipelineBar" class="boot-bar">
-        <details id="flashFirmware">
-          <summary>Flash Firmware</summary>
-          <p>AM62x-LP GP · USB DFU · RAM only</p>
-          <form id="dfuFirmwareForm" class="boot-bar-top" onsubmit="startUsbDfu(event)">
-            <label for="dfuImageDirectory">DFU firmware folder</label>
+        <details id="flashFirmware" open>
+          <summary style="cursor:pointer;font-weight:600;font-size:12px;">Send U-Boot RAM Firmware (AM62x-LP GP · USB DFU · RAM only)</summary>
+          <form id="dfuFirmwareForm" class="boot-bar-top" onsubmit="startUsbDfu(event)" style="margin-top:6px;">
+            <label for="dfuImageDirectory" style="font-size:11px;white-space:nowrap;">DFU firmware folder</label>
             <input id="dfuImageDirectory" type="text" required spellcheck="false"
-              placeholder="D:\path\to\gp-dfu-images" style="flex:1;min-width:0">
+              placeholder="D:\p\ai-hil-harness\texas-instruments\boards\am62x-lp-evm\binaries" style="flex:1;min-width:0">
+            <select id="dfuResetMode" aria-label="Firmata reset mode" style="font-size:11px;">
+              <option value="auto" selected>Reset: Auto</option>
+              <option value="cold">Reset: Cold (PORz)</option>
+              <option value="warm">Reset: Warm (RESETz)</option>
+              <option value="none">Reset: None</option>
+            </select>
             <button id="dfuBootBtn" type="submit" class="boot-btn">Send U-Boot RAM Firmware</button>
           </form>
-          <p>Use a DFU-enabled folder containing tiboot3.bin, tispl.bin and u-boot.img. Start the transfer, then reset into ROM USB DFU if the board is waiting for a reset.</p>
-          <progress id="dfuProgress" max="3" value="0" aria-label="USB DFU stage"></progress>
-          <output id="dfuBootStatus" role="status">Ready</output>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap;font-size:11px;">
+            <span id="dfuStage1" class="mono">1. tiboot3.bin</span>
+            <span>→</span>
+            <span id="dfuStage2" class="mono">2. tispl.bin</span>
+            <span>→</span>
+            <span id="dfuStage3" class="mono">3. u-boot.img</span>
+            <span>→</span>
+            <span id="dfuStagePrompt" class="mono">4. =&gt; prompt</span>
+            <span id="dfuElapsed" class="mono" style="margin-left:auto;opacity:0.8;"></span>
+          </div>
+          <progress id="dfuProgress" max="3" value="0" aria-label="USB DFU stage" style="width:100%;margin-top:4px;"></progress>
+          <output id="dfuBootStatus" role="status" style="display:block;font-size:11px;margin-top:2px;">Ready</output>
         </details>
         <div class="boot-bar-top">
           <button id="bootBtn" type="button" class="boot-btn" onclick="startBootPipeline()">Boot Hello World (UART)</button>
@@ -4067,8 +4114,9 @@ async function startUsbDfu(event) {
   document.getElementById('dfuBootBtn').disabled = true;
   try {
     const image_directory = document.getElementById('dfuImageDirectory').value.trim();
+    const reset_mode = document.getElementById('dfuResetMode')?.value || 'auto';
     const response = await fetch('/api/boot/usb-dfu', {
-      method: 'POST', body: JSON.stringify({ image_directory })
+      method: 'POST', body: JSON.stringify({ image_directory, reset_mode })
     });
     if (!response.ok) dfuRequestError = (await response.json()).error || 'USB DFU request failed';
   } catch (error) {
@@ -4083,10 +4131,33 @@ function renderUsbDfu(data) {
   const status = data.dfu_boot || {};
   document.getElementById('dfuBootBtn').disabled = dfuRequestPending || !!status.active || !!data.boot_pipeline?.active;
   document.getElementById('bootBtn').disabled = !!status.active || !!data.boot_pipeline?.active;
-  document.getElementById('dfuProgress').value = status.active ? Math.max(0, status.stage - 1) : (status.failed ? Math.max(0, status.stage - 1) : status.stage || 0);
-  const text = status.stage ? `Stage ${status.stage}/3 · ${status.message}` : status.message;
+  const stage = status.stage || 0;
+  document.getElementById('dfuProgress').value = status.active ? Math.max(0, stage - 1) : (status.failed ? Math.max(0, stage - 1) : stage);
+  const text = stage ? `Stage ${stage}/3${status.stage_name ? ' (' + status.stage_name + ')' : ''} · ${status.message}` : status.message;
   const output = document.getElementById('dfuBootStatus');
   output.textContent = dfuRequestError || text || 'Ready';
+  output.style.color = (dfuRequestError || status.failed) ? '#f87171' : (status.prompt_verified ? '#34d399' : '');
+  const elapsedEl = document.getElementById('dfuElapsed');
+  if (elapsedEl) elapsedEl.textContent = status.elapsed_ms != null ? `${(status.elapsed_ms / 1000).toFixed(1)}s` : '';
+  const stages = [
+    ['dfuStage1', 1],
+    ['dfuStage2', 2],
+    ['dfuStage3', 3],
+  ];
+  for (const [id, n] of stages) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (status.failed && stage === n) el.style.color = '#f87171';
+    else if (stage > n || (!status.active && !status.failed && stage >= n)) el.style.color = '#34d399';
+    else if (status.active && stage === n) el.style.color = '#38bdf8';
+    else el.style.color = '';
+  }
+  const promptEl = document.getElementById('dfuStagePrompt');
+  if (promptEl) {
+    if (status.prompt_verified) promptEl.style.color = '#34d399';
+    else if (status.failed && stage === 3) promptEl.style.color = '#f87171';
+    else promptEl.style.color = '';
+  }
 }
 
 async function startBootPipeline() {
@@ -5243,7 +5314,6 @@ mod tests {
             logic_busy: tokio::sync::Mutex::new(()),
             attached_uarts: std::sync::Mutex::new(HashMap::new()),
             boot_pipeline: std::sync::Mutex::new(BootPipelineState::default()),
-            dfu_boot: std::sync::Mutex::new(super::DfuBootStatus::default()),
             auto_burst: std::sync::Mutex::new(super::AutoBurstState::default()),
         });
         let studio_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -4,6 +4,7 @@ pub mod logic2_grpc;
 pub mod orchestrator;
 pub mod registry;
 pub mod traits;
+pub mod usb_dfu;
 
 pub use i2c_engine::SitaraI2cEngine;
 pub use logic2::{

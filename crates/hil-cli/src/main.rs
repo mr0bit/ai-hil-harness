@@ -76,6 +76,9 @@ enum Commands {
         profile: PathBuf,
         #[arg(long)]
         logic_url: Option<String>,
+        /// Optional JSON or YAML InterfaceOverrides file (reset_port, uarts).
+        #[arg(long)]
+        interfaces: Option<PathBuf>,
     },
 }
 
@@ -247,8 +250,16 @@ async fn main() -> Result<()> {
             }
             server::run_server_with_profile(board, bind, registry, logic_url).await?;
         }
-        Commands::Mcp { profile, logic_url } => {
-            let board = ResetOrchestrator::load_board_profile(&profile)?;
+        Commands::Mcp {
+            profile,
+            logic_url,
+            interfaces,
+        } => {
+            let mut board = ResetOrchestrator::load_board_profile(&profile)?;
+            if let Some(interfaces_path) = interfaces {
+                let overrides = load_interface_overrides(&interfaces_path)?;
+                apply_interface_overrides(&mut board, &overrides);
+            }
             hil_mcp::run_stdio_with_logic_url(board, registry, logic_url).await?;
         }
     }

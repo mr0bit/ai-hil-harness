@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,11 +9,12 @@ use hil_core::logic2::{
     extract_analyzer_id, extract_capture_id, find_first_csv_in_dir, make_temp_export_dir,
     parse_i2c_data_table_csv, parse_raw_digital_csv,
 };
+use hil_core::usb_dfu::{self, DfuBootStatus};
 use hil_core::{
     resolve_logic_defaults, DigitalChannelTrace, DigitalTriggerEdge, I2cTransaction, Logic2Client,
     LogicCaptureMode, PluginRegistry, ResetOrchestrator,
 };
-use hil_proto::{BoardProfile, ResetMode};
+use hil_proto::{BoardProfile, ResetKind, ResetMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -192,6 +194,7 @@ pub struct McpServer {
     tool_logs: Mutex<VecDeque<ToolLogEntry>>,
     uart_events: Mutex<VecDeque<UartTrafficEntry>>,
     logic_last_capture: Mutex<Option<LogicCaptureSnapshot>>,
+    dfu_boot: Mutex<DfuBootStatus>,
     next_id: Mutex<u64>,
 }
 
@@ -235,7 +238,27 @@ impl McpServer {
             tool_logs: Mutex::new(VecDeque::with_capacity(MAX_TOOL_LOGS)),
             uart_events: Mutex::new(VecDeque::with_capacity(MAX_UART_EVENTS)),
             logic_last_capture: Mutex::new(None),
+            dfu_boot: Mutex::new(DfuBootStatus::default()),
             next_id: Mutex::new(1),
+        }
+    }
+
+    pub fn dfu_boot_status(&self) -> DfuBootStatus {
+        self.dfu_boot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_dfu_boot_status(&self, status: DfuBootStatus) {
+        if let Ok(mut guard) = self.dfu_boot.lock() {
+            *guard = status;
+        }
+    }
+
+    pub fn update_dfu_boot_status(&self, f: impl FnOnce(&mut DfuBootStatus)) {
+        if let Ok(mut guard) = self.dfu_boot.lock() {
+            f(&mut guard);
         }
     }
 
@@ -492,6 +515,32 @@ impl McpServer {
                                 "trigger_channel": { "type": "integer" },
                                 "trigger_edge": { "type": "string", "enum": ["rising", "falling"], "default": "falling" },
                                 "include_traces": { "type": "boolean", "default": false }
+                            }
+                        }
+                    },
+                    {
+                        "name": "boot_usb_dfu",
+                        "description": "Boot the 3-stage AM62x-LP GP U-Boot firmware (tiboot3.bin -> tispl.bin -> u-boot.img) into RAM over USB DFU (zero eMMC writes). Optionally resets the board via Firmata first and verifies the U-Boot prompt (=>) on the main UART.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "image_directory": { "type": "string", "description": "Absolute Windows path to a folder containing tiboot3.bin, tispl.bin, and u-boot.img" },
+                                "reset_mode": { "type": "string", "enum": ["auto", "cold", "warm", "none"], "default": "auto", "description": "Firmata reset mode to trigger ROM USB DFU before transfer" },
+                                "uart_port": { "type": "string", "description": "Main UART port to verify the U-Boot prompt (defaults to profile main UART)" },
+                                "baud_rate": { "type": "integer", "default": 115200 },
+                                "verify_prompt": { "type": "boolean", "default": true, "description": "Wait for the U-Boot => prompt on UART after the three DFU transfers finish" },
+                                "prompt_timeout_s": { "type": "integer", "default": 12, "description": "Seconds to wait for the U-Boot => prompt" }
+                            },
+                            "required": ["image_directory"]
+                        }
+                    },
+                    {
+                        "name": "usb_dfu_status",
+                        "description": "Return the current status of the 3-stage USB DFU RAM boot sequence and optionally probe connected TI USB DFU targets via dfu-util -l when idle.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "probe": { "type": "boolean", "default": false, "description": "When true and no DFU boot is active, run dfu-util -l to list connected TI 0451:* DFU targets" }
                             }
                         }
                     }
@@ -774,8 +823,280 @@ impl McpServer {
                 let text = serde_json::to_string_pretty(&val)?;
                 Ok((val, text))
             }
+            "boot_usb_dfu" => {
+                let val = self.boot_usb_dfu_run(args).await?;
+                let text = serde_json::to_string_pretty(&val)?;
+                Ok((val, text))
+            }
+            "usb_dfu_status" => {
+                let val = self.usb_dfu_status_json(args).await;
+                let text = serde_json::to_string_pretty(&val)?;
+                Ok((val, text))
+            }
             other => Err(anyhow::anyhow!("Unknown tool: {}", other)),
         }
+    }
+
+    pub async fn usb_dfu_status_json(&self, args: &Value) -> Value {
+        let status = self.dfu_boot_status();
+        let probe = args.get("probe").and_then(Value::as_bool).unwrap_or(false);
+        let mut out = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+        if probe && !status.active {
+            match usb_dfu::probe_targets().await {
+                Ok(targets) => {
+                    out["connected_targets"] = serde_json::to_value(&targets).unwrap_or_else(|_| json!([]));
+                }
+                Err(e) => {
+                    out["connected_targets"] = json!([]);
+                    out["probe_error"] = json!(e.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn resolve_auto_dfu_reset_mode(&self) -> Option<&'static str> {
+        let has_cold = self
+            .profile
+            .reset_chain
+            .iter()
+            .any(|s| s.plugin == "firmata" && s.enabled && s.kind == ResetKind::Cold);
+        let has_warm = self
+            .profile
+            .reset_chain
+            .iter()
+            .any(|s| s.plugin == "firmata" && s.enabled && s.kind == ResetKind::Warm);
+        if has_cold {
+            Some("cold")
+        } else if has_warm {
+            Some("warm")
+        } else {
+            None
+        }
+    }
+
+    pub async fn boot_usb_dfu_run(&self, args: &Value) -> Result<Value> {
+        let dir_str = args
+            .get("image_directory")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing 'image_directory' argument"))?;
+        let image_directory = PathBuf::from(dir_str);
+        if !image_directory.is_absolute() {
+            anyhow::bail!("'image_directory' must be an absolute path: {}", dir_str);
+        }
+        usb_dfu::validate_image_directory(&image_directory)?;
+
+        let reset_mode_arg = args
+            .get("reset_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let reset_mode = match reset_mode_arg {
+            "none" => None,
+            "cold" => Some("cold"),
+            "warm" => Some("warm"),
+            "auto" => self.resolve_auto_dfu_reset_mode(),
+            other => anyhow::bail!("Invalid reset_mode '{}' (expected auto, cold, warm, or none)", other),
+        };
+        let verify_prompt = args
+            .get("verify_prompt")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let prompt_timeout_s = args
+            .get("prompt_timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(12)
+            .max(1);
+        let uart_port = args
+            .get("uart_port")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| resolve_uart_port(args, &self.profile));
+        let baud_rate = args
+            .get("baud_rate")
+            .and_then(Value::as_u64)
+            .unwrap_or(115_200) as u32;
+
+        {
+            let mut guard = self
+                .dfu_boot
+                .lock()
+                .map_err(|_| anyhow::anyhow!("dfu_boot lock poisoned"))?;
+            if guard.active {
+                anyhow::bail!("A USB DFU boot operation is already running");
+            }
+            *guard = DfuBootStatus {
+                active: true,
+                stage: 0,
+                stage_name: String::new(),
+                message: "Checking firmware files".to_string(),
+                failed: false,
+                image_directory: Some(dir_str.to_string()),
+                uart_port: Some(uart_port.clone()),
+                prompt_verified: false,
+                elapsed_ms: None,
+            };
+        }
+
+        let started = Instant::now();
+        if let Some(mode) = reset_mode {
+            self.update_dfu_boot_status(|st| {
+                st.message = format!("Resetting target via Firmata ({mode})");
+            });
+            let rm = match mode {
+                "cold" => ResetMode::Cold,
+                "warm" => ResetMode::Warm,
+                _ => ResetMode::Auto,
+            };
+            if let Err(error) = self
+                .orchestrator
+                .reset_target(&self.profile, rm, None)
+                .await
+            {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let msg = format!("Firmata {mode} reset failed: {error:#}");
+                self.update_dfu_boot_status(|st| {
+                    st.active = false;
+                    st.failed = true;
+                    st.message = msg.clone();
+                    st.elapsed_ms = Some(elapsed);
+                });
+                anyhow::bail!(msg);
+            }
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+
+        let transfers = usb_dfu::boot(&image_directory, |stage, message| {
+            let s1 = stage + 1;
+            self.update_dfu_boot_status(|st| {
+                st.stage = s1;
+                st.stage_name = usb_dfu::stage_name_for(s1).to_string();
+                st.message = message;
+            });
+        })
+        .await;
+
+        if let Err(error) = transfers {
+            let elapsed = started.elapsed().as_millis() as u64;
+            let msg = format!("{error:#}");
+            self.update_dfu_boot_status(|st| {
+                st.active = false;
+                st.failed = true;
+                st.message = msg.clone();
+                st.elapsed_ms = Some(elapsed);
+            });
+            return Err(error);
+        }
+
+        let mut prompt_verified = false;
+        let mut uart_excerpt = String::new();
+        if verify_prompt {
+            self.update_dfu_boot_status(|st| {
+                st.message = format!("Transfers complete. Waiting for the U-Boot prompt on {uart_port}");
+            });
+            let port_for_task = uart_port.clone();
+            let timeout_dur = Duration::from_secs(prompt_timeout_s);
+            let wait_res = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<u8>)> {
+                let mut port = serialport::new(&port_for_task, baud_rate)
+                    .timeout(Duration::from_millis(100))
+                    .open()?;
+                let _ = port.write_data_terminal_ready(true);
+                let _ = port.write_request_to_send(true);
+                let mut out = Vec::new();
+                let mut buf = [0u8; 256];
+                let mut interrupted = false;
+                let deadline = Instant::now() + timeout_dur;
+                while Instant::now() < deadline {
+                    match port.read(&mut buf) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            out.extend_from_slice(&buf[..n]);
+                            let text = String::from_utf8_lossy(&out);
+                            if text.lines().any(|line| line.trim_start().starts_with("=>")) {
+                                return Ok((true, out));
+                            }
+                            if !interrupted
+                                && (text.contains("Hit any key") || text.contains("stop autoboot"))
+                            {
+                                let _ = port.write_all(b" ");
+                                let _ = port.flush();
+                                interrupted = true;
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok((false, out))
+            })
+            .await?;
+
+            match wait_res {
+                Ok((found, bytes)) => {
+                    self.record_uart(&uart_port, "RX", &bytes);
+                    uart_excerpt = String::from_utf8_lossy(&bytes).into_owned();
+                    prompt_verified = found;
+                    if !found {
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        let msg = format!(
+                            "All three DFU transfers completed, but no U-Boot prompt appeared on {uart_port} within {prompt_timeout_s}s"
+                        );
+                        self.update_dfu_boot_status(|st| {
+                            st.active = false;
+                            st.failed = true;
+                            st.prompt_verified = false;
+                            st.message = msg.clone();
+                            st.elapsed_ms = Some(elapsed);
+                        });
+                        anyhow::bail!(msg);
+                    }
+                }
+                Err(error) => {
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    let msg = format!(
+                        "All three DFU transfers completed, but failed to open {uart_port} for prompt verification: {error:#}"
+                    );
+                    self.update_dfu_boot_status(|st| {
+                        st.active = false;
+                        st.failed = true;
+                        st.prompt_verified = false;
+                        st.message = msg.clone();
+                        st.elapsed_ms = Some(elapsed);
+                    });
+                    anyhow::bail!(msg);
+                }
+            }
+        }
+
+        let elapsed = started.elapsed().as_millis() as u64;
+        let final_msg = if prompt_verified {
+            format!("U-Boot prompt verified on {uart_port}")
+        } else {
+            "All three DFU transfers completed (prompt verification skipped)".to_string()
+        };
+        self.update_dfu_boot_status(|st| {
+            st.active = false;
+            st.failed = false;
+            st.stage = 3;
+            st.stage_name = usb_dfu::stage_name_for(3).to_string();
+            st.prompt_verified = prompt_verified;
+            st.message = final_msg;
+            st.elapsed_ms = Some(elapsed);
+        });
+
+        let mut val = serde_json::to_value(self.dfu_boot_status())?;
+        if !uart_excerpt.is_empty() {
+            let tail = if uart_excerpt.len() > 2000 {
+                &uart_excerpt[uart_excerpt.len() - 2000..]
+            } else {
+                &uart_excerpt
+            };
+            val["uart_tail"] = json!(tail);
+        }
+        Ok(val)
     }
 
     pub async fn logic_status_json(&self) -> Value {
@@ -1185,6 +1506,14 @@ fn resolve_uart_port(args: &Value, profile: &BoardProfile) -> String {
     if let Some(p) = args.get("port").and_then(Value::as_str) {
         return p.to_string();
     }
+    if let Some(main) = profile
+        .uarts
+        .iter()
+        .find(|u| u.role.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("main")))
+        .or_else(|| profile.uarts.first())
+    {
+        return main.port.clone();
+    }
     profile
         .observers
         .iter()
@@ -1355,5 +1684,34 @@ mod tests {
             .unwrap();
         assert_eq!(i2c["count"], 1);
         assert_eq!(i2c["transactions"][0]["data_hex"][0], "0xA5");
+    }
+
+    #[tokio::test]
+    async fn mcp_lists_and_validates_usb_dfu_tools() {
+        let server = McpServer::new(test_profile(), Arc::new(PluginRegistry::new()));
+        let list = server
+            .handle_request("tools/list", &Value::Null, "test")
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"boot_usb_dfu"));
+        assert!(names.contains(&"usb_dfu_status"));
+
+        let st = server.usb_dfu_status_json(&json!({})).await;
+        assert_eq!(st["active"], false);
+        assert_eq!(st["failed"], false);
+        assert_eq!(st["stage"], 0);
+
+        // Relative paths must be rejected before starting a DFU transfer.
+        let err = server
+            .boot_usb_dfu_run(&json!({ "image_directory": "relative/path" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("absolute path"));
     }
 }
