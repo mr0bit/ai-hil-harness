@@ -134,9 +134,11 @@ export default function TabletShell({
           >
             <div
               className={`@container flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[22px] glass-card ${
-                rightTab === 'uart' || rightTab === 'activity'
-                  ? 'p-2'
-                  : 'overflow-y-auto p-3'
+                rightTab === 'uart'
+                  ? 'p-0'
+                  : rightTab === 'activity'
+                    ? 'p-2'
+                    : 'overflow-y-auto p-3'
               }`}
             >
               {renderWidget(rightTab)}

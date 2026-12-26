@@ -1897,11 +1897,13 @@ export default function App() {
         </div>
         <div
           className={`pinned-pane-body @container flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden ${
-            isBench
-              ? 'overflow-hidden p-1.5'
-              : isActivity
-                ? 'overflow-hidden p-3'
-                : 'overflow-y-auto p-3'
+            wid === 'uart'
+              ? 'overflow-hidden p-0'
+              : isBench
+                ? 'overflow-hidden p-1.5'
+                : isActivity
+                  ? 'overflow-hidden p-3'
+                  : 'overflow-y-auto p-3'
           }`}
         >
           {meta.render(true)}

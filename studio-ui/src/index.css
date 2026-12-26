@@ -1043,3 +1043,94 @@ html:not([data-theme="flowos"]) [class*="ring-[#F05832]"] {
     min-width: 44px;
   }
 }
+
+/* ========================================================================= */
+/* FT4232H VT100 HARDWARE SERIAL TERMINAL (#0d1117 / #161b22 / #30363d)      */
+/* Locked authentic dark terminal palette across all 4 Studio themes         */
+/* ========================================================================= */
+.vt100-terminal {
+  background-color: #0d1117;
+  color: #e6edf3;
+  font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.vt100-tabbar,
+.vt100-statusbar {
+  background-color: #161b22;
+  border-color: #30363d;
+}
+
+.vt100-canvas {
+  background-color: #0d1117;
+  color: #e6edf3;
+  scrollbar-width: thin;
+  scrollbar-color: #30363d #0d1117;
+}
+
+.vt100-canvas::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.vt100-canvas::-webkit-scrollbar-track {
+  background: #0d1117;
+}
+
+.vt100-canvas::-webkit-scrollbar-thumb {
+  background: #30363d;
+  border-radius: 0;
+}
+
+.vt100-cursor {
+  display: inline-block;
+  margin-left: 1px;
+  color: #e6edf3;
+  line-height: 1;
+  vertical-align: baseline;
+}
+
+@keyframes vt100Blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.vt100-cursor-active {
+  animation: vt100Blink 1s steps(1, end) infinite;
+}
+
+.vt100-cursor-idle {
+  opacity: 0.35;
+}
+
+@media (max-width: 767px) {
+  .vt100-tabbar {
+    height: 36px;
+  }
+  .vt100-icon-btn {
+    min-width: 32px;
+    min-height: 32px;
+  }
+}
+
+.vt100-sep {
+  background-color: #30363d;
+  transition: background-color 120ms ease;
+  touch-action: none;
+  user-select: none;
+}
+
+.vt100-sep-v {
+  width: 3px;
+  cursor: col-resize;
+}
+
+.vt100-sep-h {
+  height: 3px;
+  cursor: row-resize;
+}
+
+.vt100-sep:hover,
+.vt100-sep[data-separator='hover'],
+.vt100-sep[data-separator='active'] {
+  background-color: #2f81f7;
+}

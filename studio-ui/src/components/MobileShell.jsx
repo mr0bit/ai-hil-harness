@@ -208,9 +208,11 @@ export default function MobileShell({
       {/* Active View: single widget at a time */}
       <main
         className={`@container flex min-h-0 flex-1 flex-col overflow-x-hidden overscroll-contain ${
-          activeTab === 'uart' || activeTab === 'activity'
-            ? 'overflow-hidden p-2'
-            : 'overflow-y-auto p-3'
+          activeTab === 'uart'
+            ? 'overflow-hidden p-0'
+            : activeTab === 'activity'
+              ? 'overflow-hidden p-2'
+              : 'overflow-y-auto p-3'
         }`}
       >
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
